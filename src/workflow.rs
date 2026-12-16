@@ -1,5 +1,7 @@
 #[path = "inline_text.rs"]
 pub(crate) mod inline_text;
+#[path = "recent.rs"]
+mod recent;
 
 use super::*;
 use std::path::Path;
@@ -65,6 +67,7 @@ impl Editor {
     pub(super) fn workflow(self: &Rc<Self>, a: &str) {
         match a {
             "open" => self.guard(Box::new(|ed| ed.choose_open(false))),
+            "recent" => self.recent_dialog(),
             "save" => self.save_then(false, false, None),
             "save-as" => self.save_then(true, false, None),
             "save-project" => self.save_then(true, true, None),
@@ -147,7 +150,7 @@ impl Editor {
             return;
         }
         self.commit_inline();
-        self.commit_curve();
+        self.commit_drawing_draft();
         self.finish_paste();
         if !self.state.borrow().dirty {
             then(self);
@@ -187,6 +190,7 @@ impl Editor {
     pub(super) fn open_path(self: &Rc<Self>, path: PathBuf) {
         match files::open(&path) {
             Ok(doc) => {
+                recent::record(&path);
                 self.state.borrow_mut().loaded(doc, Some(path));
                 self.refresh();
             }
@@ -358,6 +362,7 @@ impl Editor {
         match result {
             Ok(()) => {
                 if !export_only {
+                    recent::record(&out);
                     let mut s = self.state.borrow_mut();
                     s.file = Some(out);
                     s.dirty = false;

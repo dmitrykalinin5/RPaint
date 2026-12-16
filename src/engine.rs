@@ -257,6 +257,16 @@ fn over(dst: &mut Color, src: Color) {
         *dst = src;
         return;
     }
+    // On an opaque backdrop the alpha denominator is constant. Cancel
+    // the common factor of 255 before rounding; this is byte-identical
+    // and lets the compiler avoid three variable divisions per pixel.
+    if dst[3] == 255 {
+        let a = u32::from(src[3]);
+        for i in 0..3 {
+            dst[i] = ((a * u32::from(src[i]) + (255 - a) * u32::from(dst[i]) + 127) / 255) as u8;
+        }
+        return;
+    }
     let a = u32::from(src[3]) * 255;
     let b = u32::from(dst[3]) * (255 - u32::from(src[3]));
     let sum = a + b;
@@ -1046,335 +1056,168 @@ impl Document {
             hairline(px, w, h, from, to, |x, y, dst| dab(x, y, dst, color));
             return;
         }
-        let radius = f64::from(size) * 0.5;
-        let shift = if size.is_multiple_of(2) { 0.5 } else { 0.0 };
-        let (ax, ay) = (f64::from(from.0) + shift, f64::from(from.1) + shift);
-        let (bx, by) = (f64::from(to.0) + shift, f64::from(to.1) + shift);
-        let (dx, dy) = (bx - ax, by - ay);
-        let nib = |x: f64, y: f64| match brush {
-            Brush::Calligraphy if size >= 3 => {
-                let v = std::f64::consts::FRAC_1_SQRT_2;
-                ((x - y) * v, (x + y) * v * 3.1)
-            }
-            _ => (x, y),
-        };
-        let (vx, vy) = nib(dx, dy);
-        let len_sq = vx * vx + vy * vy;
-        let pad = radius + 1.0;
-        let ymin = ((ay.min(by) - pad).ceil() as i32).max(0);
-        let ymax = ((ay.max(by) + pad).floor() as i32).min(h - 1);
-        for y in ymin..=ymax {
-            let fy = f64::from(y);
-            // Restrict each scanline to the horizontal footprint of the
-            // segment inside this height band. In particular, distant
-            // diagonal strokes shouldn't scan an entire screen-sized box.
-            let (xmin, xmax) = if dy.abs() < 1e-12 {
-                (ax.min(bx), ax.max(bx))
-            } else {
-                let x1 = ax + dx * ((fy - ay - pad) / dy).clamp(0.0, 1.0);
-                let x2 = ax + dx * ((fy - ay + pad) / dy).clamp(0.0, 1.0);
-                (x1.min(x2), x1.max(x2))
-            };
-            let x0 = ((xmin - pad).ceil() as i32).max(0);
-            let x1 = ((xmax + pad).floor() as i32).min(w - 1);
-            for x in x0..=x1 {
-                let (u, v) = nib(f64::from(x) - ax, fy - ay);
-                let t = if len_sq > 0.0 {
-                    ((u * vx + v * vy) / len_sq).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let (ox, oy) = (u - t * vx, v - t * vy);
-                let dst = &mut px[(y * w + x) as usize];
-                if brush == Brush::Eraser {
-                    if ox.abs().max(oy.abs()) < radius {
-                        dab(x, y, dst, color);
-                    }
-                    continue;
-                }
-                let d = (ox * ox + oy * oy).sqrt();
-                if d >= radius + 0.5 {
-                    continue;
-                }
-                let edge = (radius + 0.5 - d).min(1.0);
-                let mut ink = color;
-                let coverage = match brush {
-                    Brush::Pencil => {
-                        if d <= radius {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    }
-                    Brush::Brush | Brush::Calligraphy => edge,
-                    Brush::Marker => edge * 0.52,
-                    Brush::Watercolor => {
-                        let wet = (1.0 - d / (radius + 0.5)).max(0.0);
-                        edge * (0.14 + 0.28 * wet) * (0.78 + 0.22 * noise(x, y, 153))
-                    }
-                    Brush::Oil => {
-                        let ripple = noise(x / 7, y, 2061);
-                        let tone = 0.87 + 0.22 * ripple;
-                        for c in &mut ink[..3] {
-                            *c = (f64::from(*c) * tone).round().min(255.0) as u8;
-                        }
-                        edge * (0.64 + 0.36 * ripple)
-                    }
-                    Brush::Crayon => edge * (0.05 + 0.95 * noise(x, y, 401)),
-                    Brush::Airbrush => {
-                        let amt = (1.0 - d / (radius + 0.5)).max(0.0);
-                        if d < 0.8 || noise(x, y, 319) < 0.40 * amt {
-                            edge * (0.45 + 0.55 * amt)
-                        } else {
-                            0.0
-                        }
-                    }
-                    Brush::Eraser => unreachable!(),
-                };
-                ink[3] = (f64::from(ink[3]) * coverage).round() as u8;
-                dab(x, y, dst, ink);
-            }
-        }
+
+        sweep(
+            Rect {
+                x: 0,
+                y: 0,
+                w: self.width,
+                h: self.height,
+            },
+            brush,
+            from,
+            to,
+            size,
+            color,
+            |x, y, ink| {
+                dab(x, y, &mut px[(y * w + x) as usize], ink);
+            },
+        );
     }
 
     /// Cubic Bézier with two user-controlled bends, sampled more densely on
     /// long paths. Consecutive samples always connect (even for huge inputs).
     pub fn curve(&mut self, from: Point, c1: Point, c2: Point, to: Point, size: u32, color: Color) {
-        let length = |p: Point, q: Point| {
-            (f64::from(q.0) - f64::from(p.0)).hypot(f64::from(q.1) - f64::from(p.1))
+        sample_curve(from, c1, c2, to, |a, b| {
+            self.stroke(Brush::Brush, a, b, size, color)
+        });
+    }
+}
+
+// Freehand brushes and draft contours share the same antialiased footprint.
+// Clip the output in document space without changing the source endpoints.
+fn sweep(
+    bounds: Rect,
+    brush: Brush,
+    from: Point,
+    to: Point,
+    size: u32,
+    color: Color,
+    mut dab: impl FnMut(i32, i32, Color),
+) {
+    let radius = f64::from(size) * 0.5;
+    let shift = if size.is_multiple_of(2) { 0.5 } else { 0.0 };
+    let (ax, ay) = (f64::from(from.0) + shift, f64::from(from.1) + shift);
+    let (bx, by) = (f64::from(to.0) + shift, f64::from(to.1) + shift);
+    let (dx, dy) = (bx - ax, by - ay);
+    let nib = |x: f64, y: f64| match brush {
+        Brush::Calligraphy if size >= 3 => {
+            let v = std::f64::consts::FRAC_1_SQRT_2;
+            ((x - y) * v, (x + y) * v * 3.1)
+        }
+        _ => (x, y),
+    };
+    let (vx, vy) = nib(dx, dy);
+    let len_sq = vx * vx + vy * vy;
+    let pad = radius + 1.0;
+    let ymin = ((ay.min(by) - pad).ceil() as i32).max(bounds.y);
+    let ymax = ((ay.max(by) + pad).floor() as i32).min(bounds.y + bounds.h as i32 - 1);
+    for y in ymin..=ymax {
+        let fy = f64::from(y);
+        // Restrict each scanline to the horizontal footprint of the
+        // segment inside this height band. In particular, distant
+        // diagonal strokes shouldn't scan an entire screen-sized box.
+        let (xmin, xmax) = if dy.abs() < 1e-12 {
+            (ax.min(bx), ax.max(bx))
+        } else {
+            let x1 = ax + dx * ((fy - ay - pad) / dy).clamp(0.0, 1.0);
+            let x2 = ax + dx * ((fy - ay + pad) / dy).clamp(0.0, 1.0);
+            (x1.min(x2), x1.max(x2))
         };
-        let n = ((length(from, c1) + length(c1, c2) + length(c2, to)).sqrt() * 3.0)
-            .ceil()
-            .clamp(8.0, 1024.0) as usize;
-        let mut last = from;
-        for i in 1..=n {
-            let t = i as f64 / n as f64;
-            let u = 1.0 - t;
-            let value = |a: i32, b: i32, c: i32, d: i32| {
-                (u * u * u * f64::from(a)
-                    + 3.0 * u * u * t * f64::from(b)
-                    + 3.0 * u * t * t * f64::from(c)
-                    + t * t * t * f64::from(d))
-                .round() as i32
+        let x0 = ((xmin - pad).ceil() as i32).max(bounds.x);
+        let x1 = ((xmax + pad).floor() as i32).min(bounds.x + bounds.w as i32 - 1);
+        for x in x0..=x1 {
+            let (u, v) = nib(f64::from(x) - ax, fy - ay);
+            let t = if len_sq > 0.0 {
+                ((u * vx + v * vy) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
             };
-            let pt = (
-                value(from.0, c1.0, c2.0, to.0),
-                value(from.1, c1.1, c2.1, to.1),
-            );
-            if pt != last || (i == 1 && from == to && from == c1 && from == c2) {
-                self.stroke(Brush::Brush, last, pt, size, color);
-                last = pt;
+            let (ox, oy) = (u - t * vx, v - t * vy);
+            if brush == Brush::Eraser {
+                if ox.abs().max(oy.abs()) < radius {
+                    dab(x, y, color);
+                }
+                continue;
             }
+            let d = (ox * ox + oy * oy).sqrt();
+            if d >= radius + 0.5 {
+                continue;
+            }
+            let edge = (radius + 0.5 - d).min(1.0);
+            let mut ink = color;
+            let coverage = match brush {
+                Brush::Pencil => {
+                    if d <= radius {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                Brush::Brush | Brush::Calligraphy => edge,
+                Brush::Marker => edge * 0.52,
+                Brush::Watercolor => {
+                    let wet = (1.0 - d / (radius + 0.5)).max(0.0);
+                    edge * (0.14 + 0.28 * wet) * (0.78 + 0.22 * noise(x, y, 153))
+                }
+                Brush::Oil => {
+                    let ripple = noise(x / 7, y, 2061);
+                    let tone = 0.87 + 0.22 * ripple;
+                    for c in &mut ink[..3] {
+                        *c = (f64::from(*c) * tone).round().min(255.0) as u8;
+                    }
+                    edge * (0.64 + 0.36 * ripple)
+                }
+                Brush::Crayon => edge * (0.05 + 0.95 * noise(x, y, 401)),
+                Brush::Airbrush => {
+                    let amt = (1.0 - d / (radius + 0.5)).max(0.0);
+                    if d < 0.8 || noise(x, y, 319) < 0.40 * amt {
+                        edge * (0.45 + 0.55 * amt)
+                    } else {
+                        0.0
+                    }
+                }
+                Brush::Eraser => unreachable!(),
+            };
+            ink[3] = (f64::from(ink[3]) * coverage).round() as u8;
+            dab(x, y, ink);
         }
     }
 }
 
-impl Document {
-    /// Closed polygon, even-odd winding (including self-intersections).
-    pub fn polygon(
-        &mut self,
-        pts: &[Point],
-        size: u32,
-        outline: Option<Color>,
-        fill: Option<Color>,
-    ) {
-        if pts.is_empty() {
-            return;
-        }
-        if pts.len() < 3 {
-            if let Some(ink) = outline.or(fill) {
-                self.stroke(Brush::Brush, pts[0], pts[pts.len() - 1], size, ink);
-            }
-            return;
-        }
-        let edges = || {
-            pts.iter()
-                .copied()
-                .zip(pts.iter().copied().cycle().skip(1))
-                .take(pts.len())
+fn sample_curve(from: Point, c1: Point, c2: Point, to: Point, mut draw: impl FnMut(Point, Point)) {
+    let length = |p: Point, q: Point| {
+        (f64::from(q.0) - f64::from(p.0)).hypot(f64::from(q.1) - f64::from(p.1))
+    };
+    let n = ((length(from, c1) + length(c1, c2) + length(c2, to)).sqrt() * 3.0)
+        .ceil()
+        .clamp(8.0, 1024.0) as usize;
+    let mut last = from;
+    for i in 1..=n {
+        let t = i as f64 / n as f64;
+        let u = 1.0 - t;
+        let value = |a: i32, b: i32, c: i32, d: i32| {
+            (u * u * u * f64::from(a)
+                + 3.0 * u * u * t * f64::from(b)
+                + 3.0 * u * t * t * f64::from(c)
+                + t * t * t * f64::from(d))
+            .round() as i32
         };
-        if let Some(color) = fill {
-            let ymin = pts.iter().map(|p| p.1).min().unwrap().max(0);
-            let max_pt = pts.iter().map(|p| p.1).max().unwrap();
-            let ymax = max_pt.min(self.height as i32 - 1);
-            let mut xs = Vec::with_capacity(pts.len().min(4096));
-            let w = self.width as i32;
-            let px = self.layers[self.active].pixels.as_chunks_mut::<4>().0;
-            for y in ymin..=ymax {
-                xs.clear();
-                let scan = f64::from(y) - if y == max_pt { 1e-6 } else { 0.0 };
-                for ((x0, y0), (x1, y1)) in edges() {
-                    let (ya, yb) = (f64::from(y0), f64::from(y1));
-                    if (ya > scan) != (yb > scan) {
-                        let t = (scan - ya) / (yb - ya);
-                        xs.push(f64::from(x0) + (f64::from(x1) - f64::from(x0)) * t);
-                    }
-                }
-                xs.sort_unstable_by(f64::total_cmp);
-                for span in xs.as_chunks::<2>().0 {
-                    let a = ((span[0] - 1e-6).ceil() as i32).max(0);
-                    let b = ((span[1] + 1e-6).floor() as i32).min(w - 1);
-                    if b < a {
-                        continue;
-                    }
-                    let row = &mut px[(y * w + a) as usize..=(y * w + b) as usize];
-                    if color[3] == 255 {
-                        row.fill(color);
-                    } else {
-                        for p in row {
-                            over(p, color);
-                        }
-                    }
-                }
-            }
+        let pt = (
+            value(from.0, c1.0, c2.0, to.0),
+            value(from.1, c1.1, c2.1, to.1),
+        );
+        if pt != last || (i == 1 && from == to && from == c1 && from == c2) {
+            draw(last, pt);
+            last = pt;
         }
-        if let Some(color) = outline {
-            for (p, q) in edges() {
-                if p != q {
-                    self.stroke(Brush::Brush, p, q, size, color);
-                }
-            }
-        }
-    }
-
-    pub fn shape(
-        &mut self,
-        kind: Shape,
-        from: Point,
-        to: Point,
-        size: u32,
-        outline: Option<Color>,
-        fill: Option<Color>,
-    ) {
-        let Some(ink) = outline.or(fill) else {
-            return;
-        };
-        let size = size.clamp(1, MAX_BRUSH);
-        let x0 = f64::from(from.0.min(to.0));
-        let y0 = f64::from(from.1.min(to.1));
-        let x1 = f64::from(from.0.max(to.0));
-        let y1 = f64::from(from.1.max(to.1));
-        let (w, h) = (x1 - x0, y1 - y0);
-        if kind == Shape::Line || w == 0.0 || h == 0.0 {
-            self.stroke(Brush::Brush, from, to, size, ink);
-            return;
-        }
-        if kind == Shape::Curve {
-            self.curve(from, (from.0, to.1), (to.0, from.1), to, size, ink);
-            return;
-        }
-        if matches!(
-            kind,
-            Shape::Rectangle | Shape::RoundedRectangle | Shape::Ellipse
-        ) {
-            let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
-            let (rx, ry) = (w / 2.0, h / 2.0);
-            let corner = if kind == Shape::RoundedRectangle {
-                (rx.min(ry) * 0.35).min(36.0)
-            } else {
-                0.0
-            };
-            let half = if outline.is_some() {
-                f64::from(size) / 2.0
-            } else {
-                0.0
-            };
-            let top = ((y0 - half - 1.0).floor() as i32).max(0);
-            let bottom = ((y1 + half + 1.0).ceil() as i32).min(self.height as i32 - 1);
-            let left = ((x0 - half - 1.0).floor() as i32).max(0);
-            let right = ((x1 + half + 1.0).ceil() as i32).min(self.width as i32 - 1);
-            let px = self.layers[self.active].pixels.as_chunks_mut::<4>().0;
-            if left > right {
-                return;
-            }
-            // Evaluate distance only across a narrow contour. The interior
-            // of a full-HD oval can be copied as spans instead of computing
-            // two square roots for each of its two million pixels. Bounds
-            // follow from |grad r| <= 1 / min(rx,ry) for a normalized ellipse.
-            let band = half + 1.0;
-            let threshold = band / rx.min(ry);
-            let clipped = |x: f64| (x as i32).clamp(left, right + 1);
-            for y in top..=bottom {
-                let v = (f64::from(y) - cy).abs();
-                let (outer, inner) = if kind == Shape::Ellipse {
-                    let scaled = v / ry;
-                    let hi = 1.0 + threshold;
-                    let lo = 1.0 - threshold;
-                    if scaled > hi {
-                        continue;
-                    }
-                    let span = |r: f64| rx * (r * r - scaled * scaled).max(0.0).sqrt();
-                    (span(hi), if scaled < lo { span(lo) } else { -1.0 })
-                } else {
-                    let inner = if v > ry - band {
-                        -1.0
-                    } else if v > ry - corner {
-                        rx - corner - band
-                    } else {
-                        rx - band
-                    };
-                    (rx + band, inner)
-                };
-                let begin = clipped((cx - outer).floor());
-                let end = clipped((cx + outer).ceil() + 1.0);
-                if begin >= end {
-                    continue;
-                }
-                let (mid0, mid1) = if inner >= 0.0 {
-                    (
-                        clipped((cx - inner).ceil()),
-                        clipped((cx + inner).floor() + 1.0),
-                    )
-                } else {
-                    (begin, begin)
-                };
-                if let (Some(c), true) = (fill, mid0 < mid1) {
-                    let base = y as usize * self.width as usize;
-                    let row = &mut px[base + mid0 as usize..base + mid1 as usize];
-                    if c[3] == 255 {
-                        row.fill(c);
-                    } else {
-                        for p in row {
-                            over(p, c);
-                        }
-                    }
-                }
-                for x in (begin..mid0).chain(mid1..end) {
-                    let u = (f64::from(x) - cx).abs();
-                    let distance = if kind == Shape::Ellipse {
-                        // Distance approximation normalized by the local
-                        // gradient, keeping outline width near-constant.
-                        let (a, b) = (u / rx, v / ry);
-                        let r = (a * a + b * b).sqrt();
-                        let (gx, gy) = (a / rx, b / ry);
-                        if r < 1e-10 {
-                            -rx.min(ry)
-                        } else {
-                            r * (r - 1.0) / (gx * gx + gy * gy).sqrt()
-                        }
-                    } else {
-                        let (a, b) = (u - rx + corner, v - ry + corner);
-                        let (dx, dy) = (a.max(0.), b.max(0.));
-                        (dx * dx + dy * dy).sqrt() + a.max(b).min(0.) - corner
-                    };
-                    let dst = &mut px[(y as usize * self.width as usize) + x as usize];
-                    if let Some(c) = fill {
-                        paint_coverage(dst, c, 1.0 - distance);
-                    }
-                    if let Some(c) = outline {
-                        paint_coverage(dst, c, half + 0.5 - distance.abs());
-                    }
-                }
-            }
-            return;
-        }
-
-        let path = shape_path(kind, from, to);
-        self.polygon(&path, size, outline, fill);
     }
 }
 
-/// Vertices shared by the UI's vector preview and the final raster.
+#[path = "draft_raster.rs"]
+mod draft_raster;
+
+/// Vertices shared by shape preview and commit, rounded in document space.
 /// Closed contours are returned without repeating the initial point.
 /// Ellipses, rectangles, lines and cubic curves have direct renderers.
 pub fn shape_path(kind: Shape, from: Point, to: Point) -> Vec<Point> {

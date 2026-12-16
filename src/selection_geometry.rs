@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Handle(i32, i32);
+pub(super) struct Handle(pub(super) i32, pub(super) i32);
 const HANDLES: [Handle; 8] = [
     Handle(-1, -1),
     Handle(1, -1),

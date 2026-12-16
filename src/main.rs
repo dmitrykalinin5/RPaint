@@ -5,6 +5,7 @@ mod edit;
 mod engine;
 mod files;
 mod selection_geometry;
+mod shape_tool;
 mod ui;
 mod workflow;
 
@@ -36,12 +37,6 @@ enum Drag {
         point: Point,
         brush: Brush,
         color: Color,
-    },
-    Shape {
-        from: Point,
-        to: Point,
-        kind: Shape,
-        secondary: bool,
     },
     Select {
         start: Point,
@@ -89,6 +84,7 @@ struct State {
     floating: Option<Floating>,
     polygon: Vec<Point>,
     curve: Option<curve_tool::Curve>,
+    shape_draft: Option<shape_tool::ShapeDraft>,
     drag: Option<Drag>,
     cursor: Option<Point>,
     cache: Option<cairo::ImageSurface>,
@@ -114,6 +110,7 @@ impl Default for State {
             floating: None,
             polygon: Vec::new(),
             curve: None,
+            shape_draft: None,
             drag: None,
             cursor: None,
             cache: None,
@@ -124,6 +121,9 @@ impl Default for State {
     }
 }
 impl State {
+    fn has_drawing_draft(&self) -> bool {
+        self.curve.is_some() || self.shape_draft.is_some()
+    }
     fn changed(&mut self) {
         self.cache = None;
         self.dirty = true;
@@ -137,6 +137,7 @@ impl State {
         self.floating = None;
         self.polygon.clear();
         self.curve = None;
+        self.shape_draft = None;
         self.cache = None;
         self.dirty = false;
         self.layer_signature = None;
@@ -236,7 +237,11 @@ impl Editor {
                 let mut s = ed.state.borrow_mut();
                 s.cursor = Some(pos);
                 let preview = !s.polygon.is_empty() || s.rulers;
+                let cursor = shape_tool::cursor(&s, x, y, ed.ui().size.value() as u32);
                 drop(s);
+                if let Some(cursor) = cursor {
+                    ed.ui().canvas.set_cursor_from_name(Some(cursor));
+                }
                 ed.status();
                 if preview {
                     ed.ui().canvas.queue_draw();
@@ -252,6 +257,16 @@ impl Editor {
         });
         u.canvas.add_controller(motion);
         self.wire_zoom();
+        for control in [&u.size, &u.opacity] {
+            let weak = Rc::downgrade(self);
+            control.connect_value_changed(move |_| {
+                if let Some(ed) = weak.upgrade()
+                    && ed.state.borrow().shape_draft.is_some()
+                {
+                    ed.ui().canvas.queue_draw();
+                }
+            });
+        }
         let weak = Rc::downgrade(self);
         u.zoom.connect_value_changed(move |z| {
             if let Some(ed) = weak.upgrade() {
@@ -277,6 +292,27 @@ impl Editor {
             } else {
                 k.to_lower()
             };
+            let editing_shape = ed.state.borrow().shape_draft.is_some();
+            if editing_shape
+                && ed.ui().canvas.has_focus()
+                && !ctrl
+                && !mods.contains(gdk::ModifierType::ALT_MASK)
+            {
+                let step = if shift { 10 } else { 1 };
+                let nudge = match key {
+                    gdk::Key::Left => Some((-step, 0)),
+                    gdk::Key::Right => Some((step, 0)),
+                    gdk::Key::Up => Some((0, -step)),
+                    gdk::Key::Down => Some((0, step)),
+                    _ => None,
+                };
+                if let Some((dx, dy)) = nudge
+                    && !ed.file_dialog_active()
+                    && ed.nudge_shape(dx, dy)
+                {
+                    return glib::Propagation::Stop;
+                }
+            }
             let action = match (key, ctrl, shift) {
                 (gdk::Key::n, true, false) => "new",
                 (gdk::Key::q, true, false) => "quit",
@@ -309,9 +345,9 @@ impl Editor {
                 (gdk::Key::Delete, false, _) => "delete",
                 (gdk::Key::Escape, false, _) => "deselect",
                 (gdk::Key::Return | gdk::Key::KP_Enter, false, _)
-                    if ed.state.borrow().curve.is_some() =>
+                    if ed.state.borrow().has_drawing_draft() =>
                 {
-                    "commit-curve"
+                    "commit-drawing-draft"
                 }
                 (gdk::Key::Return, false, _) if ed.state.borrow().floating.is_some() => {
                     "commit-paste"
@@ -335,7 +371,7 @@ impl Editor {
                 return glib::Propagation::Stop;
             }
             ed.commit_inline();
-            ed.commit_curve();
+            ed.commit_drawing_draft();
             if !ed.state.borrow().dirty && ed.state.borrow().floating.is_none() {
                 return glib::Propagation::Proceed;
             }
@@ -360,7 +396,7 @@ impl Editor {
                 f64::from(s.doc.height) * s.zoom,
                 format!(
                     "{}{name}",
-                    if s.dirty || s.floating.is_some() || s.curve.is_some() {
+                    if s.dirty || s.floating.is_some() || s.has_drawing_draft() {
                         "● "
                     } else {
                         ""
@@ -388,8 +424,8 @@ impl Editor {
         {
             let s = self.state.borrow();
             u.history(
-                s.floating.is_some() || s.curve.is_some() || s.doc.can_undo(),
-                s.floating.is_none() && s.curve.is_none() && s.doc.can_redo(),
+                s.floating.is_some() || s.has_drawing_draft() || s.doc.can_undo(),
+                s.floating.is_none() && !s.has_drawing_draft() && s.doc.can_redo(),
             );
         }
         let changed = self.state.borrow().layer_signature.as_ref() != Some(&sig);
@@ -424,7 +460,7 @@ impl Editor {
                 let weak = Rc::downgrade(self);
                 label.connect_clicked(move |_| {
                     if let Some(ed) = weak.upgrade() {
-                        ed.commit_curve();
+                        ed.commit_drawing_draft();
                         let mut s = ed.state.borrow_mut();
                         s.doc.active = i;
                         s.selection = None;
@@ -459,7 +495,9 @@ impl Editor {
             .as_ref()
             .map(|r| format!("       Выделение: {} × {}", r.area.w, r.area.h))
             .unwrap_or_default();
-        let hint = if s.curve.is_some() {
+        let hint = if s.shape_draft.is_some() {
+            "    Фигура: маркеры · Enter: применить · Esc: отменить"
+        } else if s.curve.is_some() {
             "    Кривая: маркеры · Enter: применить · Esc: отменить"
         } else if s.tool == "curve" {
             "    Протяните начальный отрезок кривой"
@@ -471,8 +509,20 @@ impl Editor {
             s.doc.width, s.doc.height
         ));
     }
-    fn change_doc(self: &Rc<Self>, f: impl FnOnce(&mut Document)) {
+    fn commit_drawing_draft(self: &Rc<Self>) {
         self.commit_curve();
+        if self.commit_shape() {
+            self.ui().canvas.set_cursor_from_name(Some("crosshair"));
+        }
+    }
+    fn cancel_drawing_draft(self: &Rc<Self>) {
+        if self.cancel_shape() {
+            self.ui().canvas.set_cursor_from_name(Some("crosshair"));
+        }
+        self.cancel_curve();
+    }
+    fn change_doc(self: &Rc<Self>, f: impl FnOnce(&mut Document)) {
+        self.commit_drawing_draft();
         {
             let mut s = self.state.borrow_mut();
             if s.doc.edit_if_changed(f) {
@@ -502,6 +552,10 @@ impl Editor {
         if self.file_dialog_active() {
             return;
         }
+        if a == "recent" {
+            self.workflow(a);
+            return;
+        }
         self.commit_inline();
         if let Some((kind, hex)) = a.split_once(':') {
             match kind {
@@ -522,23 +576,25 @@ impl Editor {
             self.refresh();
             return;
         }
-        if a == "commit-curve" {
-            self.commit_curve();
+        if a == "commit-drawing-draft" {
+            self.commit_drawing_draft();
             return;
         }
-        let editing_curve = self.state.borrow().curve.is_some();
-        if editing_curve {
+        let (editing_draft, editing_shape) = {
+            let s = self.state.borrow();
+            (s.has_drawing_draft(), s.shape_draft.is_some())
+        };
+        if editing_draft {
             match a {
                 "deselect" | "delete" | "undo" => {
-                    self.cancel_curve();
+                    self.cancel_drawing_draft();
                     return;
                 }
                 "redo" => return,
                 "zoom-in" | "zoom-out" | "zoom-fit" | "zoom-100" | "grid" | "rulers" | "layers"
                 | "view-fullscreen" | "swap-colors" => {}
-                _ => {
-                    self.commit_curve();
-                }
+                "edit-color" | "edit-color-secondary" if editing_shape => {}
+                _ => self.commit_drawing_draft(),
             }
         }
         let pending = self.state.borrow().floating.is_some();
@@ -737,11 +793,14 @@ impl Editor {
     }
     fn begin(self: &Rc<Self>, x: f64, y: f64, secondary: bool, mods: gdk::ModifierType) {
         self.commit_inline();
-        let settle = self.state.borrow().tool == "curve" && self.state.borrow().floating.is_some();
+        let settle = {
+            let s = self.state.borrow();
+            s.floating.is_some() && shape(&s.tool).is_some()
+        };
         if settle {
             self.finish_paste();
         }
-        if self.curve_press(x, y, secondary, mods) {
+        if self.curve_press(x, y, secondary, mods) || self.shape_press(x, y, secondary, mods) {
             return;
         }
         let mut s = self.state.borrow_mut();
@@ -876,13 +935,6 @@ impl Editor {
                         brush,
                         color,
                     });
-                } else if let Some(kind) = shape(&tool).filter(|_| in_doc && tool != "curve") {
-                    s.drag = Some(Drag::Shape {
-                        from: p,
-                        to: p,
-                        kind,
-                        secondary,
-                    });
                 }
             }
         }
@@ -890,7 +942,7 @@ impl Editor {
         self.refresh();
     }
     fn drag_to(self: &Rc<Self>, x: f64, y: f64, mods: gdk::ModifierType) {
-        if self.curve_move(x, y, mods) {
+        if self.curve_move(x, y, mods) || self.shape_move(x, y, mods) {
             return;
         }
         let mut s = self.state.borrow_mut();
@@ -909,13 +961,6 @@ impl Editor {
                 s.doc.stroke(*brush, *point, p, sw, *color);
                 *point = p;
                 s.changed();
-            }
-            Drag::Shape { from, to, kind, .. } => {
-                *to = if lock {
-                    constrain(*from, p, matches!(kind, Shape::Line))
-                } else {
-                    p
-                }
             }
             Drag::Select { start, end, free } => {
                 let p = clip_point(&s.doc, p);
@@ -967,30 +1012,12 @@ impl Editor {
         self.ui().canvas.queue_draw();
     }
     fn finish(self: &Rc<Self>, x: f64, y: f64, mods: gdk::ModifierType) {
-        if self.curve_release(x, y, mods) {
+        if self.curve_release(x, y, mods) || self.shape_release(x, y, mods) {
             return;
         }
         self.drag_to(x, y, mods);
         let mut s = self.state.borrow_mut();
         match s.drag.take() {
-            Some(Drag::Shape {
-                from,
-                to,
-                kind,
-                secondary,
-            }) => {
-                let size = self.ui().size.value() as u32;
-                let (front, back) = s.active_colors(secondary, self.ui().opacity.value() / 100.);
-                let edge =
-                    (s.outline || matches!(kind, Shape::Line | Shape::Curve)).then_some(front);
-                let fill = s.shape_fill.then_some(back);
-                if (edge.is_some() || fill.is_some())
-                    && s.doc
-                        .edit_if_changed(|doc| doc.shape(kind, from, to, size, edge, fill))
-                {
-                    s.changed();
-                }
-            }
             Some(Drag::Select { start, end, free }) => {
                 s.selection = if let Some(v) = free.filter(|p| p.len() >= 3) {
                     let min_x = v.iter().map(|p| p.0).min().unwrap_or(start.0);
@@ -1105,14 +1132,16 @@ impl Editor {
         // Pattern in screen pixels so transparency is legible at every magnification.
         checker(c, dark);
         if let Some(surf) = &s.cache {
-            let _ = c.save();
-            c.scale(z, z);
-            let _ = c.set_source_surface(surf, 0., 0.);
-            c.source().set_filter(cairo::Filter::Nearest);
-            let _ = c.paint();
-            let _ = c.restore();
+            shape_tool::paint_base(c, surf, z);
         }
         curve_tool::draw(c, &s, dark);
+        shape_tool::draw(
+            c,
+            &s,
+            dark,
+            self.ui().size.value() as u32,
+            self.ui().opacity.value() / 100.,
+        );
         if s.grid && z >= 4.0 {
             let (left, top, right, bottom) = c.clip_extents().unwrap_or((0., 0., dw * z, dh * z));
             c.set_source_rgba(0.1, 0.12, 0.15, 0.25);
@@ -1130,28 +1159,6 @@ impl Editor {
             let _ = c.stroke();
         }
         match &s.drag {
-            Some(Drag::Shape {
-                from,
-                to,
-                kind,
-                secondary,
-                ..
-            }) => {
-                let (front, back) = s.active_colors(*secondary, self.ui().opacity.value() / 100.);
-                let _ = c.save();
-                c.scale(z, z);
-                let f = (s.outline || matches!(kind, Shape::Line | Shape::Curve)).then_some(front);
-                shape_preview(
-                    c,
-                    *kind,
-                    *from,
-                    *to,
-                    self.ui().size.value(),
-                    f,
-                    s.shape_fill.then_some(back),
-                );
-                let _ = c.restore();
-            }
             Some(Drag::Select { start, end, free }) => {
                 if let Some(points) = free {
                     dash_path(c, points, z, 0, 0, false)
@@ -1588,75 +1595,6 @@ fn rulers(c: &cairo::Context, z: f64, w: i32, h: i32, dark: bool) {
         c.move_to(-9., t);
         c.line_to(-4., t);
         let _ = c.stroke();
-    }
-}
-fn shape_preview(
-    c: &cairo::Context,
-    k: Shape,
-    a: Point,
-    b: Point,
-    stroke: f64,
-    edge: Option<Color>,
-    fill: Option<Color>,
-) {
-    let (ax, ay, bx, by) = (
-        f64::from(a.0),
-        f64::from(a.1),
-        f64::from(b.0),
-        f64::from(b.1),
-    );
-    let (x, y, w, h) = (
-        ax.min(bx),
-        ay.min(by),
-        (bx - ax).abs().max(1.),
-        (by - ay).abs().max(1.),
-    );
-    match k {
-        Shape::Line => {
-            c.move_to(ax, ay);
-            c.line_to(bx, by);
-        }
-        Shape::Curve => {
-            c.move_to(ax, ay);
-            c.curve_to(ax, by, bx, ay, bx, by);
-        }
-        Shape::Ellipse => {
-            let _ = c.save();
-            c.translate(x + w / 2., y + h / 2.);
-            c.scale(w / 2., h / 2.);
-            c.arc(0., 0., 1., 0., std::f64::consts::TAU);
-            let _ = c.restore();
-        }
-        Shape::Rectangle => c.rectangle(x, y, w, h),
-        Shape::RoundedRectangle => {
-            let r = (w.min(h) * 0.175).min(36.);
-            let hp = std::f64::consts::FRAC_PI_2;
-            for (cx, cy, i) in [
-                (x + w - r, y + r, -1.),
-                (x + w - r, y + h - r, 0.),
-                (x + r, y + h - r, 1.),
-                (x + r, y + r, 2.),
-            ] {
-                c.arc(cx, cy, r, i * hp, (i + 1.) * hp);
-            }
-            c.close_path();
-        }
-        _ => trace(c, &engine::shape_path(k, a, b), 1.0, 0, 0, true),
-    }
-    if !matches!(k, Shape::Line | Shape::Curve)
-        && let Some(p) = fill
-    {
-        color(c, p);
-        let _ = c.fill_preserve();
-    }
-    if let Some(p) = edge {
-        color(c, p);
-        c.set_line_width(stroke);
-        c.set_line_join(cairo::LineJoin::Round);
-        c.set_line_cap(cairo::LineCap::Round);
-        let _ = c.stroke();
-    } else {
-        c.new_path();
     }
 }
 fn main() -> glib::ExitCode {

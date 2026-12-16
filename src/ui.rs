@@ -393,6 +393,10 @@ fn paint_glyph(c: &cairo::Context, name: &str, fg: gdk::RGBA) {
             finish();
             path(&[(14., 3.), (14., 8.), (19., 8.)]);
         }
+        "recent" => {
+            circle(12., 12., 8.5);
+            path(&[(12., 7.), (12., 12.), (15.8, 14.2)]);
+        }
         "open" => {
             closed(
                 c,
@@ -1064,6 +1068,7 @@ fn top_menus(
         &[
             ("new", "Создать", "Ctrl+N"),
             ("open", "Открыть…", "Ctrl+O"),
+            ("recent", "Недавние файлы…", ""),
             SEP,
             ("save", "Сохранить", "Ctrl+S"),
             ("save-as", "Сохранить как…", "F12"),
