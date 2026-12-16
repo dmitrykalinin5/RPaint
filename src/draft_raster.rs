@@ -954,7 +954,7 @@ mod tests {
     fn stack(w: u32, h: u32) -> Document {
         let layers = (0..4)
             .map(|k| {
-                let pixels = (0..w * h)
+                let pixels: Vec<u8> = (0..w * h)
                     .flat_map(|i| {
                         [
                             (i * 37 + k * 41) as u8,
@@ -971,7 +971,7 @@ mod tests {
                 Layer {
                     name: k.to_string(),
                     visible: k != 2,
-                    pixels,
+                    pixels: pixels.into(),
                 }
             })
             .collect();

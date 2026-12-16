@@ -1,7 +1,7 @@
 //! Isolated 4K drawing-path microbenchmark. Run manually, never as part of normal CI.
 use crate::{
     State, cairo, canvas_render,
-    engine::{Brush, Document},
+    engine::{Brush, Color, Document},
     recovery::RecoveryStore,
     surface,
 };
@@ -34,14 +34,27 @@ fn memory(stage: &str) {
             .join(", ")
     );
 }
-fn fixture() -> Document {
-    let mut doc = Document::new(4096, 4096);
-    doc.add_layer();
-    doc.add_layer();
-    doc.active = 1;
-    for (layer, value) in doc.layers.iter_mut().zip([255, 0, 96]) {
+fn recovery_snapshot(doc: &Document) -> Document {
+    let mut snapshot = doc.preview_clone();
+    // Reproduce the 0.1.6 eager byte copy on the same renderer/runtime
+    // without requiring a second Cargo build or another physical machine.
+    if std::env::var_os("RPAINT_BENCH_EAGER_SNAPSHOT").is_some() {
+        for l in &mut snapshot.layers {
+            l.pixels = l.pixels.to_vec().into();
+        }
+    }
+    snapshot
+}
+fn fixture(side: u32, layers: usize) -> Document {
+    let mut doc = Document::new(side, side);
+    for _ in 1..layers {
+        doc.add_layer();
+    }
+    doc.active = 1.min(layers - 1);
+    let stride = side as usize;
+    for (layer, value) in doc.layers.iter_mut().zip([255, 0, 96, 173]) {
         for (i, pixel) in layer.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let stripe = (i / 4096 / 128 + i % 4096 / 128) as u8;
+            let stripe = (i / stride / 128 + i % stride / 128) as u8;
             *pixel = [
                 stripe,
                 90,
@@ -71,7 +84,7 @@ fn canvas_perf() {
     fs::DirBuilder::new().mode(0o700).create(&temp).unwrap();
     let store = RecoveryStore::at(&temp).unwrap();
     let mut s = State {
-        doc: fixture(),
+        doc: fixture(4096, 3),
         ..State::default()
     };
     let clip = cairo::ImageSurface::create(cairo::Format::ARgb32, 1280, 720).unwrap();
@@ -104,7 +117,7 @@ fn canvas_perf() {
             brush.push(elapsed);
             from = to;
         }
-        let (elapsed, clone) = measure(|| s.doc.preview_clone());
+        let (elapsed, clone) = measure(|| recovery_snapshot(&s.doc));
         clone_ms.push(elapsed);
         memory("live snapshot");
         std::thread::scope(|scope| {
@@ -170,4 +183,54 @@ fn canvas_perf() {
     store.clear().unwrap();
     drop(store);
     fs::remove_dir_all(&temp).unwrap();
+}
+
+#[test]
+#[ignore = "large raster timing: requires a 900 MiB isolated memory budget"]
+fn recovery_cow_perf() {
+    // Separate from Cairo and gzip: keep the previous state alive exactly
+    // as a stalled checkpoint worker would, without timing its I/O or CPU.
+    let large_single = std::env::var_os("RPAINT_BENCH_SINGLE_LAYER").is_some();
+    let (side, layers) = if large_single { (8192, 1) } else { (4096, 4) };
+    let mut doc = fixture(side, layers);
+    memory("loaded fixture");
+    let mut capture = Vec::new();
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    let mut after_drop = Vec::new();
+    for n in 0..5 {
+        let (time, snap) = measure(|| recovery_snapshot(&doc));
+        capture.push(time);
+        let x = 128 + 16 * n;
+        let y = 128;
+        let k = (y as usize * side as usize + x as usize) * 4;
+        let old: Color = snap.layers[snap.active].pixels[k..k + 4]
+            .try_into()
+            .unwrap();
+        assert_ne!(old, [72, 81, 91, 255]);
+        if n == 0 {
+            memory("snapshot kept alive, no edits yet");
+        }
+        first.push(measure(|| doc.stroke(Brush::Pencil, (x, y), (x, y), 1, [72, 81, 91, 255])).0);
+        if n == 0 {
+            memory("snapshot kept alive, first changed active pixel");
+        }
+        second.push(
+            measure(|| doc.stroke(Brush::Pencil, (x, y + 1), (x, y + 1), 1, [72, 81, 91, 255])).0,
+        );
+        assert_eq!(snap.layers[snap.active].pixels[k..k + 4], old);
+        assert_eq!(doc.layers[doc.active].pixels[k..k + 4], [72, 81, 91, 255]);
+        drop(snap);
+        // No copy remains when writing after a completely finished checkpoint.
+        let done = recovery_snapshot(&doc);
+        drop(done);
+        after_drop.push(
+            measure(|| doc.stroke(Brush::Pencil, (x, y + 2), (x, y + 2), 1, [72, 81, 91, 255])).0,
+        );
+    }
+    println!("fixture: {side}x{side}x{layers}");
+    median("recovery UI snapshot", &mut capture);
+    median("first changed pixel, snapshot held", &mut first);
+    median("next changed pixel, snapshot held", &mut second);
+    median("first changed pixel, snapshot released", &mut after_drop);
 }

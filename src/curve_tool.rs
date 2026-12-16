@@ -118,7 +118,7 @@ impl Curve {
         // Seed the tracked brush to suppress darker seams at segment joins.
         tile.stroke(Brush::Brush, a, a, self.size, ink);
         tile.curve(a, b, c, d, self.size, ink);
-        let mut pixels = tile.layers.pop().unwrap().pixels;
+        let mut pixels = tile.layers.pop().unwrap().pixels.into_vec();
         // Apply opacity once to the complete stroke, even when bent back on itself.
         if self.ink[3] != 255 {
             for a in pixels[3..].iter_mut().step_by(4) {
@@ -228,7 +228,7 @@ impl Editor {
 fn composite(doc: &Document, r: Rect, ink: &[u8]) -> Vec<u8> {
     let mut active = Document::from_rgba(r.w, r.h, doc.copy_rect(r)).unwrap();
     active.paste(0, 0, r.w, r.h, ink);
-    doc.composite_preview(r, active.layers.pop().unwrap().pixels)
+    doc.composite_preview(r, active.layers.pop().unwrap().pixels.into_vec())
 }
 
 pub(super) fn preview(s: &State, visible: Rect, mut emit: impl FnMut(Rect, Vec<u8>)) {

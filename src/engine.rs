@@ -4,6 +4,7 @@
 //! actions and a single checkpoint() for a multi-event brush stroke.
 use std::collections::VecDeque;
 use std::convert::TryInto;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 pub type Color = [u8; 4];
@@ -16,11 +17,61 @@ const HISTORY_BYTES: usize = 192 * 1024 * 1024;
 const HISTORY_STEPS: usize = 80;
 const MAX_BRUSH: u32 = 1024;
 
+/// A contiguous RGBA allocation that can be shared with a read-only
+/// recovery snapshot. The first actual write detaches only this layer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LayerPixels(Arc<Vec<u8>>);
+
+impl From<Vec<u8>> for LayerPixels {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(bytes))
+    }
+}
+impl Deref for LayerPixels {
+    type Target = Vec<u8>;
+
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+impl DerefMut for LayerPixels {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        Arc::make_mut(&mut self.0)
+    }
+}
+impl LayerPixels {
+    pub fn into_vec(self) -> Vec<u8> {
+        Arc::unwrap_or_clone(self.0)
+    }
+
+    fn unique_mut(&mut self) -> Option<&mut Vec<u8>> {
+        Arc::get_mut(&mut self.0)
+    }
+
+    fn shared(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+
+    fn overwrite(&mut self, color: Color) {
+        if let Some(bytes) = self.unique_mut() {
+            bytes.as_chunks_mut::<4>().0.fill(color);
+        } else {
+            // The old bytes belong to a snapshot. Fully replacing a layer
+            // does not need to copy data that would immediately be erased.
+            let mut out = vec![0; self.len()];
+            if color != CLEAR {
+                out.as_chunks_mut::<4>().0.fill(color);
+            }
+            *self = out.into();
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layer {
     pub name: String,
     pub visible: bool,
-    pub pixels: Vec<u8>,
+    pub pixels: LayerPixels,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -162,22 +213,36 @@ impl Packed {
     // Restore into an existing layer when its geometry is unchanged. For a
     // 4096² document this avoids faulting 64 MiB of new pages per layer on
     // every Undo/Redo. If dimensions changed, don't pin the old allocation.
-    fn restore_pixels(&self, pixels: &mut Vec<u8>, len: usize) {
+    fn restore_pixels(&self, pixels: &mut LayerPixels, len: usize) {
+        if pixels.len() == len {
+            if let Some(out) = pixels.unique_mut() {
+                self.restore_into(out);
+                return;
+            }
+            // Unchanged shared layers stay shared, including hidden ones.
+            if self.matches(pixels) {
+                return;
+            }
+        }
+        let out = match self {
+            Self::Literal(raw) => raw.clone(),
+            Self::Rle(_) => {
+                let mut out = vec![0; len];
+                self.restore_into(&mut out);
+                out
+            }
+        };
+        *pixels = out.into();
+    }
+
+    fn restore_into(&self, mut out: &mut [u8]) {
         let runs = match self {
             Self::Literal(raw) => {
-                if pixels.len() == len {
-                    pixels.copy_from_slice(raw);
-                } else {
-                    *pixels = raw.clone();
-                }
+                out.copy_from_slice(raw);
                 return;
             }
             Self::Rle(runs) => runs,
         };
-        if pixels.len() != len {
-            *pixels = vec![0; len];
-        }
-        let mut out = pixels.as_mut_slice();
         for (block, bytes) in Self::runs(runs) {
             let (dst, rest) = out.split_at_mut(bytes);
             if bytes == block.len() {
@@ -223,7 +288,11 @@ impl Frame {
             .iter()
             .map(|layer| {
                 let pixels = Packed::new(&layer.pixels);
-                bytes += pixels.bytes() + layer.name.len() + std::mem::size_of::<Layer>();
+                // Charge the same RGBA and metadata budget as before COW;
+                // a smaller live Layer handle does not change Undo retention.
+                bytes += pixels.bytes()
+                    + layer.name.len()
+                    + std::mem::size_of::<(String, bool, Vec<u8>)>();
                 (layer.name.clone(), layer.visible, pixels)
             })
             .collect();
@@ -373,7 +442,7 @@ impl Document {
             vec![Layer {
                 name: "Фон".into(),
                 visible: true,
-                pixels: rgba,
+                pixels: rgba.into(),
             }],
             0,
         )
@@ -397,6 +466,8 @@ impl Document {
             tip: None,
         })
     }
+    /// A history-free snapshot with independent layer metadata and shared
+    /// immutable pixels. Safe to send to a worker while editing continues.
     pub fn preview_clone(&self) -> Self {
         Self {
             width: self.width,
@@ -470,7 +541,7 @@ impl Document {
         self.layers.resize_with(snapshot.layers.len(), || Layer {
             name: String::new(),
             visible: true,
-            pixels: Vec::new(),
+            pixels: LayerPixels::default(),
         });
         for (layer, (name, visible, pixels)) in self.layers.iter_mut().zip(&snapshot.layers) {
             layer.name.clone_from(name);
@@ -516,7 +587,7 @@ impl Document {
         let Some(bottom) = visible.next() else {
             return vec![0; self.width as usize * self.height as usize * 4];
         };
-        let mut out = bottom.pixels.clone();
+        let mut out = bottom.pixels.to_vec();
         for layer in visible {
             blend_slice(&mut out, &layer.pixels);
         }
@@ -532,7 +603,7 @@ impl Document {
             Layer {
                 name: format!("Слой {}", self.layers.len() + 1),
                 visible: true,
-                pixels: vec![0; self.width as usize * self.height as usize * 4],
+                pixels: vec![0; self.width as usize * self.height as usize * 4].into(),
             },
         );
     }
@@ -598,6 +669,11 @@ impl Document {
     pub fn clear_rect(&mut self, r: Rect) {
         if let Some((x, y, _, _, w, h)) = clip(r.x, r.y, r.w, r.h, self.width, self.height) {
             let p = &mut self.layers[self.active].pixels;
+            if w == self.width as usize && h == self.height as usize {
+                p.overwrite(CLEAR);
+                return;
+            }
+            let p = p.as_mut_slice();
             for j in y..y + h {
                 let i = (j * self.width as usize + x) * 4;
                 p[i..i + w * 4].fill(0);
@@ -610,6 +686,18 @@ impl Document {
         }
         if let Some((dx, dy, sx, sy, width, height)) = clip(x, y, w, h, self.width, self.height) {
             let dest = &mut self.layers[self.active].pixels;
+            if dest.shared()
+                && rgba
+                    .as_chunks::<4>()
+                    .0
+                    .chunks_exact(w as usize)
+                    .skip(sy)
+                    .take(height)
+                    .all(|row| row[sx..sx + width].iter().all(|p| p[3] == 0))
+            {
+                return;
+            }
+            let dest = dest.as_mut_slice();
             for j in 0..height {
                 let a = ((sy + j) * w as usize + sx) * 4;
                 let b = ((dy + j) * self.width as usize + dx) * 4;
@@ -625,7 +713,7 @@ impl Document {
             return;
         }
         for layer in &mut self.layers {
-            layer.pixels = extract(&layer.pixels, self.width, self.height, rect);
+            layer.pixels = extract(&layer.pixels, self.width, self.height, rect).into();
         }
         self.width = rect.w;
         self.height = rect.h;
@@ -690,7 +778,7 @@ impl Document {
             Layer {
                 name: "Фон".into(),
                 visible: true,
-                pixels,
+                pixels: pixels.into(),
             },
         );
         self.active += 1;
@@ -700,7 +788,7 @@ impl Document {
     }
     /// Repaint the entire bottom layer. Undoable when preceded by checkpoint.
     pub fn set_background(&mut self, color: Color) {
-        self.layers[0].pixels.as_chunks_mut::<4>().0.fill(color);
+        self.layers[0].pixels.overwrite(color);
     }
     pub fn resize_image(&mut self, w: u32, h: u32) {
         if !self.can_resize(w, h) || (w, h) == (self.width, self.height) {
@@ -724,7 +812,7 @@ impl Document {
                     *p = bilinear([top[x0], top[x1], bottom[x0], bottom[x1]], fx, fy);
                 }
             }
-            layer.pixels = out;
+            layer.pixels = out.into();
         }
         self.width = w;
         self.height = h;
@@ -749,7 +837,7 @@ impl Document {
                     *p = from[sy * sw + sx];
                 }
             }
-            layer.pixels = out;
+            layer.pixels = out.into();
         }
         self.width = w;
         self.height = h;
@@ -781,7 +869,7 @@ impl Document {
                     dest[i] = p;
                 }
             }
-            layer.pixels = out;
+            layer.pixels = out.into();
         }
         std::mem::swap(&mut self.width, &mut self.height);
     }
@@ -814,16 +902,18 @@ impl Document {
             return;
         }
         let (w, h) = (self.width as usize, self.height as usize);
-        let pixels = self.layers[self.active].pixels.as_chunks_mut::<4>().0;
+        let layer = &mut self.layers[self.active].pixels;
+        let pixels = layer.as_chunks::<4>().0;
         let start = y as usize * w + x as usize;
         let target = pixels[start];
         if tol == 0 && target == color {
             return;
         }
         if tol == 255 || (pixels[0] == target && pixels.iter().all(|&p| p == target)) {
-            pixels.fill(color);
+            layer.overwrite(color);
             return;
         }
+        let pixels = layer.as_chunks_mut::<4>().0;
         let matches = |c: Color| {
             if c[3] == 0 && target[3] == 0 {
                 return true;
@@ -977,14 +1067,7 @@ impl StrokeTip {
         }
     }
 }
-fn hairline(
-    px: &mut [Color],
-    w: i32,
-    h: i32,
-    a: Point,
-    b: Point,
-    mut dab: impl FnMut(i32, i32, &mut Color),
-) {
+fn hairline(w: i32, h: i32, a: Point, b: Point, mut dab: impl FnMut(i32, i32)) {
     let Some(((mut x, mut y), (x1, y1))) = line_points(a, b, w, h) else {
         return;
     };
@@ -992,8 +1075,7 @@ fn hairline(
     let (sx, sy) = ((x1 - x).signum(), (y1 - y).signum());
     let mut err = dx + dy;
     loop {
-        let dst = &mut px[(y * w + x) as usize];
-        dab(x, y, dst);
+        dab(x, y);
         if x == x1 && y == y1 {
             break;
         }
@@ -1009,15 +1091,38 @@ fn hairline(
     }
 }
 
+fn stroke_footprint(
+    bounds: Rect,
+    brush: Brush,
+    from: Point,
+    to: Point,
+    size: u32,
+    color: Color,
+    mut dab: impl FnMut(i32, i32, Color),
+) {
+    if size == 1 && matches!(brush, Brush::Pencil | Brush::Eraser) {
+        hairline(bounds.w as i32, bounds.h as i32, from, to, |x, y| {
+            dab(x, y, color)
+        });
+    } else {
+        sweep(bounds, brush, from, to, size, color, dab);
+    }
+}
+
 impl Document {
     /// Cover a swept nib using the distance to the segment rather than
     /// stamping at fixed intervals. The cost scales with painted area,
     /// not stroke length times the full area of the brush.
     pub fn stroke(&mut self, brush: Brush, from: Point, to: Point, size: u32, color: Color) {
-        let w = self.width as i32;
-        let h = self.height as i32;
+        let w = self.width as usize;
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            w: self.width,
+            h: self.height,
+        };
         let active = self.active;
-        let px = self.layers[active].pixels.as_chunks_mut::<4>().0;
+        let pixels = &mut self.layers[active].pixels;
         let size = size.clamp(1, MAX_BRUSH);
         let previous = self.tip.take().filter(|t| {
             from != to
@@ -1066,27 +1171,32 @@ impl Document {
                 over(dst, ink);
             }
         };
-        if size == 1 && matches!(brush, Brush::Pencil | Brush::Eraser) {
-            hairline(px, w, h, from, to, |x, y, dst| dab(x, y, dst, color));
-            return;
+        if let Some(bytes) = pixels.unique_mut() {
+            let px = bytes.as_chunks_mut::<4>().0;
+            stroke_footprint(bounds, brush, from, to, size, color, |x, y, ink| {
+                dab(x, y, &mut px[y as usize * w + x as usize], ink);
+            });
+        } else {
+            // A drawn footprint can be empty, clipped out, or repaint the
+            // same colour. Keep sharing until the first changed pixel.
+            let mut shared = Some(pixels);
+            let mut detached: Option<&mut [Color]> = None;
+            stroke_footprint(bounds, brush, from, to, size, color, |x, y, ink| {
+                let i = y as usize * w + x as usize;
+                if let Some(px) = detached.as_deref_mut() {
+                    dab(x, y, &mut px[i], ink);
+                    return;
+                }
+                let before = shared.as_deref().unwrap().as_chunks::<4>().0[i];
+                let mut after = before;
+                dab(x, y, &mut after, ink);
+                if before != after {
+                    let px = shared.take().unwrap().as_chunks_mut::<4>().0;
+                    px[i] = after;
+                    detached = Some(px);
+                }
+            });
         }
-
-        sweep(
-            Rect {
-                x: 0,
-                y: 0,
-                w: self.width,
-                h: self.height,
-            },
-            brush,
-            from,
-            to,
-            size,
-            color,
-            |x, y, ink| {
-                dab(x, y, &mut px[(y * w + x) as usize], ink);
-            },
-        );
     }
 
     /// Cubic Bézier with two user-controlled bends, sampled more densely on
@@ -1453,7 +1563,7 @@ mod tests {
         let mut seed = 123;
         for _ in 0..5 {
             d.add_layer();
-            for c in &mut d.layers[d.active].pixels {
+            for c in d.layers[d.active].pixels.iter_mut() {
                 *c = (rng(&mut seed) >> 24) as u8;
             }
         }
@@ -1504,6 +1614,78 @@ mod tests {
         assert_eq!(d.active, 1);
     }
     #[test]
+    fn recovery_snapshot_shares_only_unchanged_layers() {
+        let mut d = Document::new(13, 9);
+        for n in 1..=3 {
+            d.add_layer();
+            let l = &mut d.layers[n];
+            l.name = format!("Слой {n} 🍂");
+            l.visible = n % 2 == 0;
+            l.pixels[4..8].copy_from_slice(&[42, 159, 78, 0]);
+        }
+        let original: Vec<_> = d.layers.iter().map(|l| l.pixels.to_vec()).collect();
+        d.active = 1;
+        d.checkpoint();
+        d.layers[1].pixels[..4].copy_from_slice(&[56, 67, 78, 89]);
+        let edited = d.preview_clone();
+        assert!(!edited.can_undo() && !edited.can_redo());
+        for (now, old) in d.layers.iter().zip(&edited.layers) {
+            assert_eq!(now.pixels.as_ptr(), old.pixels.as_ptr());
+        }
+        assert!(d.undo());
+        for (i, l) in d.layers.iter().enumerate() {
+            assert_eq!(l.pixels.as_slice(), original[i].as_slice());
+            assert_eq!(
+                l.pixels.as_ptr() == edited.layers[i].pixels.as_ptr(),
+                i != 1
+            );
+        }
+        let after_undo = d.preview_clone();
+        assert!(d.redo());
+        assert_eq!(edited.layers, d.layers);
+        d.rotate(1);
+        d.layers[1].name = "Новый текст".into();
+        d.layers[1].visible = true;
+        d.active = 3;
+        d.remove_layer();
+        assert_eq!((edited.width, edited.height, edited.active), (13, 9, 1));
+        assert_eq!(edited.layers.len(), 4);
+        assert_eq!(edited.layers[1].name, "Слой 1 🍂");
+        assert!(!edited.layers[1].visible);
+        assert_eq!(
+            &edited.layers[1].pixels[..8],
+            &[56, 67, 78, 89, 42, 159, 78, 0]
+        );
+        assert_eq!(
+            after_undo.layers[1].pixels.as_slice(),
+            original[1].as_slice()
+        );
+    }
+
+    #[test]
+    fn recovery_snapshot_does_not_detach_for_clipped_or_identical_paint() {
+        let mut d = Document::new(15, 17);
+        let snap = d.preview_clone();
+        let storage = d.layers[0].pixels.as_ptr();
+        d.fill(5, 6, WHITE);
+        d.stroke(Brush::Pencil, (4, 4), (7, 7), 1, WHITE);
+        d.stroke(Brush::Pencil, (-100, 4), (-90, 8), 1, RED);
+        d.stroke(Brush::Marker, (4, 4), (7, 7), 7, [1, 2, 3, 0]);
+        d.paste(-1, 0, 3, 1, &[7, 0, 0, 255, 7, 9, 1, 0, 2, 3, 5, 0]);
+        assert_eq!(storage, d.layers[0].pixels.as_ptr());
+        d.stroke(Brush::Pencil, (4, 4), (7, 7), 1, RED);
+        let detached = d.layers[0].pixels.as_ptr();
+        assert_ne!(storage, detached);
+        assert_eq!(snap.pixel(4, 4), WHITE);
+        d.stroke(Brush::Pencil, (7, 7), (8, 8), 1, RED);
+        assert_eq!(detached, d.layers[0].pixels.as_ptr());
+        let next = d.preview_clone();
+        drop(next);
+        d.stroke(Brush::Pencil, (8, 8), (9, 9), 1, RED);
+        assert_eq!(detached, d.layers[0].pixels.as_ptr());
+    }
+
+    #[test]
     fn raw_and_compressed_history_roundtrip_bytes() {
         let mut seed = 1;
         for count in [1, 2, 3, 7, 32, 89, 128, 255, 1024, 65_539] {
@@ -1517,13 +1699,13 @@ mod tests {
                     raw.extend_from_slice(&current);
                 }
                 let packed = Packed::new(&raw);
-                let mut restored = Vec::new();
+                let mut restored = LayerPixels::default();
                 packed.restore_pixels(&mut restored, raw.len());
-                assert_eq!(restored, raw);
+                assert_eq!(restored.as_slice(), raw.as_slice());
                 let storage = restored.as_ptr();
                 restored.fill(99);
                 packed.restore_pixels(&mut restored, raw.len());
-                assert_eq!(restored, raw);
+                assert_eq!(restored.as_slice(), raw.as_slice());
                 assert_eq!(storage, restored.as_ptr());
                 assert!(packed.matches(&raw));
                 assert!(!packed.matches(&raw[1..]));
@@ -1719,7 +1901,11 @@ mod tests {
                     q.push_back(i + 1);
                 }
             }
-            assert_eq!(d.layers[0].pixels, raw, "flood {trial}");
+            assert_eq!(
+                d.layers[0].pixels.as_slice(),
+                raw.as_slice(),
+                "flood {trial}"
+            );
         }
     }
     #[test]
@@ -1779,7 +1965,7 @@ mod tests {
                 let changed = fast.layers[0]
                     .pixels
                     .iter()
-                    .zip(&slow.layers[0].pixels)
+                    .zip(slow.layers[0].pixels.iter())
                     .filter(|(a, b)| a != b)
                     .count();
                 assert_eq!(changed, 0, "stroke {brush:?} width {size}");

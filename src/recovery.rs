@@ -384,7 +384,7 @@ mod tests {
         doc.layers.push(Layer {
             name: "Тень 🍂".into(),
             visible: false,
-            pixels: vec![6, 109, 255, 0, 4, 9, 64, 117],
+            pixels: vec![6, 109, 255, 0, 4, 9, 64, 117].into(),
         });
         doc.active = 1;
         let old = home.store();

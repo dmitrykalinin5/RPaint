@@ -397,7 +397,7 @@ pub(crate) fn read_project(mut input: impl BufRead) -> Result<Document, String> 
         layers.push(Layer {
             name,
             visible,
-            pixels,
+            pixels: pixels.into(),
         });
     }
     // Reading one byte beyond the expected size forces the decoder to validate
@@ -650,7 +650,8 @@ mod tests {
         doc.layers[0].pixels = [
             0, 0, 0, 0, 11, 77, 201, 140, 180, 90, 110, 255, 0, 0, 0, 255,
         ]
-        .repeat(3);
+        .repeat(3)
+        .into();
         doc.add_layer();
         doc.layers[1].name = "Скрытый шар".into();
         doc.layers[1].pixels.fill(89);

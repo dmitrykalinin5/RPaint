@@ -436,7 +436,8 @@ pub fn quarter_turn_selection(
 /// connected outside. A foreground object touching a single corner is safe.
 pub fn remove_background(doc: &mut Document, tolerance: u8) {
     let (w, h) = (doc.width as usize, doc.height as usize);
-    let pixels = doc.layers[doc.active].pixels.as_chunks_mut::<4>().0;
+    let layer = &mut doc.layers[doc.active].pixels;
+    let pixels = layer.as_chunks::<4>().0;
     let corners = [
         pixels[0],
         pixels[w - 1],
@@ -470,6 +471,10 @@ pub fn remove_background(doc: &mut Document, tolerance: u8) {
         .filter(|&i| matches(pixels[i], key))
         .map(|i| i as u32)
         .collect();
+    if pending.is_empty() {
+        return;
+    }
+    let pixels = layer.as_chunks_mut::<4>().0;
     while let Some(seed) = pending.pop() {
         let i = seed as usize;
         if !matches(pixels[i], key) {
@@ -523,7 +528,7 @@ fn remap_layers(
         output.push(rgba);
     }
     for (layer, rgba) in doc.layers.iter_mut().zip(output) {
-        layer.pixels = rgba;
+        layer.pixels = rgba.into();
     }
     doc.width = width;
     doc.height = height;
@@ -805,7 +810,7 @@ mod tests {
         assert_eq!(doc.copy_rect(rect(1, 1, 1, 1)), CLEAR);
         assert_eq!(doc.copy_rect(rect(0, 3, 1, 1)), [60, 60, 60, 195]);
         assert_eq!(doc.copy_rect(rect(3, 3, 1, 1)), [195; 4]);
-        assert_eq!(doc.layers[0].pixels, vec![255; 4 * 4 * 4]);
+        assert_eq!(doc.layers[0].pixels.as_slice(), [255; 4 * 4 * 4]);
         invert(&mut doc, Some(rect(i32::MAX, i32::MAX, u32::MAX, u32::MAX)));
         invert(&mut doc, None);
         assert_eq!(doc.copy_rect(rect(3, 3, 1, 1)), [60, 60, 60, 195]);
@@ -1163,7 +1168,7 @@ mod tests {
                 expected.flip(horizontal);
                 assert_eq!(
                     mirror_selection(w, h, &input, horizontal).unwrap(),
-                    expected.layers[0].pixels
+                    expected.layers[0].pixels.as_slice()
                 );
             }
             for turns in [-1, 0, 1, 2, 3, i32::MIN, i32::MAX] {
@@ -1171,14 +1176,14 @@ mod tests {
                 expected.rotate(turns);
                 let (nw, nh, out) = quarter_turn_selection(w, h, &input, turns).unwrap();
                 assert_eq!((nw, nh), (expected.width, expected.height));
-                assert_eq!(out, expected.layers[0].pixels);
+                assert_eq!(out, expected.layers[0].pixels.as_slice());
             }
             for (nw, nh) in [(1, 1), (3, 7), (15, 2), (4, 9)] {
                 let mut expected = doc.clone();
                 expected.resize_image_nearest(nw, nh);
                 assert_eq!(
                     scale_pixels(w, h, &input, nw, nh).unwrap(),
-                    expected.layers[0].pixels
+                    expected.layers[0].pixels.as_slice()
                 );
             }
             assert_eq!(input, doc.layers[0].pixels);
