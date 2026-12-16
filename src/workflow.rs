@@ -860,6 +860,60 @@ impl Editor {
         });
         d.present();
     }
+    pub(super) fn rotate_shape_dialog(self: &Rc<Self>) {
+        let Some(angle) = self
+            .state
+            .borrow()
+            .shape_draft
+            .as_ref()
+            .map(|d| d.angle_degrees())
+        else {
+            return;
+        };
+        let d = gtk::MessageDialog::builder()
+            .transient_for(&self.ui().window)
+            .modal(true)
+            .message_type(gtk::MessageType::Other)
+            .title("Повернуть фигуру")
+            .text("Угол фигуры")
+            .secondary_text("Положительный угол поворачивает по часовой стрелке.")
+            .build();
+        let angle_field = gtk::SpinButton::with_range(-360.0, 360.0, 0.5);
+        angle_field.set_digits(1);
+        angle_field.set_value(angle);
+        angle_field.set_halign(gtk::Align::Center);
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let dialog = d.downgrade();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+                && let Some(d) = dialog.upgrade()
+            {
+                d.response(gtk::ResponseType::Accept);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        angle_field.add_controller(keys);
+        angle_field.set_margin_top(12);
+        angle_field.set_margin_bottom(12);
+        angle_field.set_tooltip_text(Some("Угол в градусах"));
+        d.content_area().append(&angle_field);
+        d.add_buttons(&[
+            ("Отмена", gtk::ResponseType::Cancel),
+            ("Применить", gtk::ResponseType::Accept),
+        ]);
+        d.set_default_response(gtk::ResponseType::Accept);
+        gtk::prelude::GtkWindowExt::set_focus(&d, Some(&angle_field));
+        self.ask(d, move |ed, response| {
+            if response == gtk::ResponseType::Accept {
+                angle_field.update();
+                ed.set_shape_angle(angle_field.value());
+            }
+        });
+    }
+
     #[allow(deprecated)]
     fn print_document(&self) {
         let s = self.state.borrow();

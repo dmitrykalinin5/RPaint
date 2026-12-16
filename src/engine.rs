@@ -1093,12 +1093,30 @@ fn sweep(
     to: Point,
     size: u32,
     color: Color,
+    dab: impl FnMut(i32, i32, Color),
+) {
+    let shift = if size.is_multiple_of(2) { 0.5 } else { 0.0 };
+    sweep_at(
+        bounds,
+        brush,
+        (f64::from(from.0) + shift, f64::from(from.1) + shift),
+        (f64::from(to.0) + shift, f64::from(to.1) + shift),
+        size,
+        color,
+        dab,
+    );
+}
+
+fn sweep_at(
+    bounds: Rect,
+    brush: Brush,
+    (ax, ay): (f64, f64),
+    (bx, by): (f64, f64),
+    size: u32,
+    color: Color,
     mut dab: impl FnMut(i32, i32, Color),
 ) {
     let radius = f64::from(size) * 0.5;
-    let shift = if size.is_multiple_of(2) { 0.5 } else { 0.0 };
-    let (ax, ay) = (f64::from(from.0) + shift, f64::from(from.1) + shift);
-    let (bx, by) = (f64::from(to.0) + shift, f64::from(to.1) + shift);
     let (dx, dy) = (bx - ax, by - ay);
     let nib = |x: f64, y: f64| match brush {
         Brush::Calligraphy if size >= 3 => {

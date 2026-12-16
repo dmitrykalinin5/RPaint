@@ -4,6 +4,7 @@ mod curve_tool;
 mod edit;
 mod engine;
 mod files;
+mod polygon_tool;
 mod selection_geometry;
 mod shape_tool;
 mod ui;
@@ -82,7 +83,7 @@ struct State {
     shape_fill: bool,
     selection: Option<Selection>,
     floating: Option<Floating>,
-    polygon: Vec<Point>,
+    polygon_draft: Option<polygon_tool::PolygonDraft>,
     curve: Option<curve_tool::Curve>,
     shape_draft: Option<shape_tool::ShapeDraft>,
     drag: Option<Drag>,
@@ -108,7 +109,7 @@ impl Default for State {
             shape_fill: false,
             selection: None,
             floating: None,
-            polygon: Vec::new(),
+            polygon_draft: None,
             curve: None,
             shape_draft: None,
             drag: None,
@@ -122,7 +123,7 @@ impl Default for State {
 }
 impl State {
     fn has_drawing_draft(&self) -> bool {
-        self.curve.is_some() || self.shape_draft.is_some()
+        self.curve.is_some() || self.shape_draft.is_some() || self.polygon_draft.is_some()
     }
     fn changed(&mut self) {
         self.cache = None;
@@ -135,7 +136,7 @@ impl State {
         self.drag = None;
         self.selection = None;
         self.floating = None;
-        self.polygon.clear();
+        self.polygon_draft = None;
         self.curve = None;
         self.shape_draft = None;
         self.cache = None;
@@ -228,7 +229,7 @@ impl Editor {
         u.canvas.add_controller(drag);
         let motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
-        motion.connect_motion(move |_, x, y| {
+        motion.connect_motion(move |motion, x, y| {
             if let Some(ed) = weak.upgrade() {
                 let pos = {
                     let s = ed.state.borrow();
@@ -236,9 +237,15 @@ impl Editor {
                 };
                 let mut s = ed.state.borrow_mut();
                 s.cursor = Some(pos);
-                let preview = !s.polygon.is_empty() || s.rulers;
-                let cursor = shape_tool::cursor(&s, x, y, ed.ui().size.value() as u32);
+                let polygon = s.polygon_draft.is_some();
+                let preview = polygon || s.rulers;
+                let size = ed.ui().size.value() as u32;
+                let cursor = shape_tool::cursor(&s, x, y, size)
+                    .or_else(|| polygon_tool::cursor(&s, x, y, size));
                 drop(s);
+                if polygon {
+                    ed.polygon_move(x, y, motion.current_event_state());
+                }
                 if let Some(cursor) = cursor {
                     ed.ui().canvas.set_cursor_from_name(Some(cursor));
                 }
@@ -251,7 +258,14 @@ impl Editor {
         let weak = Rc::downgrade(self);
         motion.connect_leave(move |_| {
             if let Some(ed) = weak.upgrade() {
-                ed.state.borrow_mut().cursor = None;
+                let had_polygon = {
+                    let mut s = ed.state.borrow_mut();
+                    s.cursor = None;
+                    s.polygon_draft.is_some()
+                };
+                if had_polygon {
+                    ed.ui().canvas.queue_draw();
+                }
                 ed.status()
             }
         });
@@ -261,7 +275,10 @@ impl Editor {
             let weak = Rc::downgrade(self);
             control.connect_value_changed(move |_| {
                 if let Some(ed) = weak.upgrade()
-                    && ed.state.borrow().shape_draft.is_some()
+                    && {
+                        let s = ed.state.borrow();
+                        s.shape_draft.is_some() || s.polygon_draft.is_some()
+                    }
                 {
                     ed.ui().canvas.queue_draw();
                 }
@@ -292,8 +309,11 @@ impl Editor {
             } else {
                 k.to_lower()
             };
-            let editing_shape = ed.state.borrow().shape_draft.is_some();
-            if editing_shape
+            let editing_geometry = {
+                let s = ed.state.borrow();
+                s.shape_draft.is_some() || s.polygon_draft.is_some()
+            };
+            if editing_geometry
                 && ed.ui().canvas.has_focus()
                 && !ctrl
                 && !mods.contains(gdk::ModifierType::ALT_MASK)
@@ -308,7 +328,7 @@ impl Editor {
                 };
                 if let Some((dx, dy)) = nudge
                     && !ed.file_dialog_active()
-                    && ed.nudge_shape(dx, dy)
+                    && (ed.nudge_shape(dx, dy) || ed.nudge_polygon(dx, dy))
                 {
                     return glib::Propagation::Stop;
                 }
@@ -351,9 +371,6 @@ impl Editor {
                 }
                 (gdk::Key::Return, false, _) if ed.state.borrow().floating.is_some() => {
                     "commit-paste"
-                }
-                (gdk::Key::Return, false, _) if !ed.state.borrow().polygon.is_empty() => {
-                    "commit-polygon"
                 }
                 (gdk::Key::Return, false, _) if ed.state.borrow().selection.is_some() => "deselect",
                 _ => return glib::Propagation::Proceed,
@@ -495,14 +512,23 @@ impl Editor {
             .as_ref()
             .map(|r| format!("       Выделение: {} × {}", r.area.w, r.area.h))
             .unwrap_or_default();
-        let hint = if s.shape_draft.is_some() {
-            "    Фигура: маркеры · Enter: применить · Esc: отменить"
+        let hint = if let Some(shape) = &s.shape_draft {
+            format!(
+                "    Фигура {:.1}° · Enter: применить · Esc: отменить",
+                shape.angle_degrees()
+            )
+        } else if let Some(polygon) = &s.polygon_draft {
+            if polygon.editing() {
+                "    Вершины · Enter: применить · Esc: отменить".into()
+            } else {
+                "    Замкните контур или нажмите Enter".into()
+            }
         } else if s.curve.is_some() {
-            "    Кривая: маркеры · Enter: применить · Esc: отменить"
+            "    Кривая: маркеры · Enter: применить · Esc: отменить".into()
         } else if s.tool == "curve" {
-            "    Протяните начальный отрезок кривой"
+            "    Протяните начальный отрезок кривой".into()
         } else {
-            ""
+            String::new()
         };
         self.ui().status.set_text(&format!(
             "{pos}       {} × {} пкс{sel}{hint}",
@@ -511,6 +537,7 @@ impl Editor {
     }
     fn commit_drawing_draft(self: &Rc<Self>) {
         self.commit_curve();
+        self.commit_polygon();
         if self.commit_shape() {
             self.ui().canvas.set_cursor_from_name(Some("crosshair"));
         }
@@ -520,6 +547,7 @@ impl Editor {
             self.ui().canvas.set_cursor_from_name(Some("crosshair"));
         }
         self.cancel_curve();
+        self.cancel_polygon();
     }
     fn change_doc(self: &Rc<Self>, f: impl FnOnce(&mut Document)) {
         self.commit_drawing_draft();
@@ -580,10 +608,31 @@ impl Editor {
             self.commit_drawing_draft();
             return;
         }
-        let (editing_draft, editing_shape) = {
+        let (editing_draft, editing_shape, editing_polygon) = {
             let s = self.state.borrow();
-            (s.has_drawing_draft(), s.shape_draft.is_some())
+            (
+                s.has_drawing_draft(),
+                s.shape_draft.is_some(),
+                s.polygon_draft.is_some(),
+            )
         };
+        if editing_shape {
+            match a {
+                "rotate-right" => {
+                    self.rotate_shape(90.);
+                    return;
+                }
+                "rotate-left" => {
+                    self.rotate_shape(-90.);
+                    return;
+                }
+                "rotate-custom" | "rotate-arbitrary" => {
+                    self.rotate_shape_dialog();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if editing_draft {
             match a {
                 "deselect" | "delete" | "undo" => {
@@ -593,7 +642,7 @@ impl Editor {
                 "redo" => return,
                 "zoom-in" | "zoom-out" | "zoom-fit" | "zoom-100" | "grid" | "rulers" | "layers"
                 | "view-fullscreen" | "swap-colors" => {}
-                "edit-color" | "edit-color-secondary" if editing_shape => {}
+                "edit-color" | "edit-color-secondary" if editing_shape || editing_polygon => {}
                 _ => self.commit_drawing_draft(),
             }
         }
@@ -656,7 +705,7 @@ impl Editor {
                 if changed {
                     s.selection = None;
                     s.drag = None;
-                    s.polygon.clear();
+                    s.polygon_draft = None;
                     s.changed();
                 }
             }
@@ -672,7 +721,7 @@ impl Editor {
             "deselect" => {
                 let mut s = self.state.borrow_mut();
                 s.selection = None;
-                s.polygon.clear();
+                s.polygon_draft = None;
                 s.drag = None;
             }
             "delete" => {
@@ -750,7 +799,6 @@ impl Editor {
                     w.fullscreen();
                 }
             }
-            "commit-polygon" => self.commit_polygon(),
             tool if brush(tool).is_some()
                 || shape(tool).is_some()
                 || [
@@ -766,7 +814,7 @@ impl Editor {
             {
                 let mut s = self.state.borrow_mut();
                 s.tool = tool.to_owned();
-                s.polygon.clear();
+                s.polygon_draft = None;
                 s.drag = None;
                 if !matches!(tool, "select" | "select-free") {
                     s.selection = None;
@@ -776,31 +824,19 @@ impl Editor {
         }
         self.refresh();
     }
-    fn commit_polygon(self: &Rc<Self>) {
-        let (vertices, edge, fill, size) = {
-            let mut s = self.state.borrow_mut();
-            let (f, b) = s.active_colors(false, self.ui().opacity.value() / 100.0);
-            (
-                std::mem::take(&mut s.polygon),
-                s.outline.then_some(f),
-                s.shape_fill.then_some(b),
-                self.ui().size.value() as u32,
-            )
-        };
-        if vertices.len() >= 2 {
-            self.change_doc(|d| d.polygon(&vertices, size, edge, fill));
-        }
-    }
     fn begin(self: &Rc<Self>, x: f64, y: f64, secondary: bool, mods: gdk::ModifierType) {
         self.commit_inline();
         let settle = {
             let s = self.state.borrow();
-            s.floating.is_some() && shape(&s.tool).is_some()
+            s.floating.is_some() && (shape(&s.tool).is_some() || s.tool == "polygon")
         };
         if settle {
             self.finish_paste();
         }
-        if self.curve_press(x, y, secondary, mods) || self.shape_press(x, y, secondary, mods) {
+        if self.curve_press(x, y, secondary, mods)
+            || self.shape_press(x, y, secondary, mods)
+            || self.polygon_press(x, y, secondary, mods)
+        {
             return;
         }
         let mut s = self.state.borrow_mut();
@@ -872,18 +908,6 @@ impl Editor {
                 self.inline_text(p);
                 return;
             }
-            "polygon" if in_doc => {
-                if secondary
-                    || s.polygon
-                        .last()
-                        .is_some_and(|last| (last.0 - p.0).abs() <= 2 && (last.1 - p.1).abs() <= 2)
-                {
-                    drop(s);
-                    self.commit_polygon();
-                    return;
-                }
-                s.polygon.push(p);
-            }
             "select" | "select-free" if !secondary => {
                 let src = s
                     .selection
@@ -942,7 +966,10 @@ impl Editor {
         self.refresh();
     }
     fn drag_to(self: &Rc<Self>, x: f64, y: f64, mods: gdk::ModifierType) {
-        if self.curve_move(x, y, mods) || self.shape_move(x, y, mods) {
+        if self.curve_move(x, y, mods)
+            || self.shape_move(x, y, mods)
+            || self.polygon_move(x, y, mods)
+        {
             return;
         }
         let mut s = self.state.borrow_mut();
@@ -1012,7 +1039,10 @@ impl Editor {
         self.ui().canvas.queue_draw();
     }
     fn finish(self: &Rc<Self>, x: f64, y: f64, mods: gdk::ModifierType) {
-        if self.curve_release(x, y, mods) || self.shape_release(x, y, mods) {
+        if self.curve_release(x, y, mods)
+            || self.shape_release(x, y, mods)
+            || self.polygon_release(x, y, mods)
+        {
             return;
         }
         self.drag_to(x, y, mods);
@@ -1127,8 +1157,7 @@ impl Editor {
         c.rectangle(3., 3., dw * z, dh * z);
         let _ = c.fill();
         let _ = c.save();
-        c.rectangle(0., 0., dw * z, dh * z);
-        c.clip();
+        shape_tool::clip_canvas(c, dw * z, dh * z);
         // Pattern in screen pixels so transparency is legible at every magnification.
         checker(c, dark);
         if let Some(surf) = &s.cache {
@@ -1136,6 +1165,13 @@ impl Editor {
         }
         curve_tool::draw(c, &s, dark);
         shape_tool::draw(
+            c,
+            &s,
+            dark,
+            self.ui().size.value() as u32,
+            self.ui().opacity.value() / 100.,
+        );
+        polygon_tool::draw(
             c,
             &s,
             dark,
@@ -1242,13 +1278,6 @@ impl Editor {
                 }
             }
         }
-        if !s.polygon.is_empty() {
-            let mut p = s.polygon.clone();
-            if let Some(pos) = s.cursor {
-                p.push(pos);
-            }
-            dash_path(c, &p, z, 0, 0, false);
-        }
         if let Some(f) = s
             .floating
             .as_ref()
@@ -1296,6 +1325,8 @@ impl Editor {
                 z,
             );
         }
+        shape_tool::draw_handles(c, &s);
+        polygon_tool::draw_handles(c, &s);
         if s.rulers {
             rulers(c, z, w, h, dark);
         }
@@ -1511,6 +1542,7 @@ fn checker(c: &cairo::Context, dark: bool) {
         }
         let pattern = cairo::SurfacePattern::create(&tile);
         pattern.set_extend(cairo::Extend::Repeat);
+        shape_tool::set_checker_pattern(c, &pattern);
         let _ = c.set_source(pattern);
         let _ = c.paint();
     }

@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "rpaint"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "flate2",
  "gtk4",
