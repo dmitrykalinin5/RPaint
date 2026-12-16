@@ -56,7 +56,7 @@ fn spans(rect: Rect, polygon: Option<&[Point]>, mut emit: impl FnMut(i64, i64, i
         }
         return;
     };
-    if path.len() < 3 || x1 == x0 || y1 == y0 {
+    if x1 == x0 || y1 == y0 || !valid_lasso(rect, path) {
         return;
     }
     let mut edges = Vec::with_capacity(path.len());
@@ -169,9 +169,29 @@ pub fn invert(doc: &mut Document, area: Option<Rect>) {
     }
 }
 
+/// A colour-keyed lift leaves the keyed background at its original position.
+/// The key is RGB only, independent of the current brush opacity.
+pub fn clear_selection_keyed(
+    doc: &mut Document,
+    rect: Rect,
+    polygon: Option<&[Point]>,
+    key: Option<Color>,
+) {
+    if let Some(key) = key {
+        edit_selection(doc, rect, polygon, |line| {
+            for pixel in line {
+                if pixel[..3] != key[..3] {
+                    *pixel = [0; 4];
+                }
+            }
+        });
+    } else {
+        clear_selection(doc, rect, polygon);
+    }
+}
+
 /// Capture before clearing so moving an overlapping selection never smears.
-/// dest is the new upper-left corner, not a displacement. Chroma-keyed pixels
-/// are neither removed from the source nor painted over the destination.
+/// dest is the new upper-left corner, not a displacement.
 pub fn transfer_selection(
     doc: &mut Document,
     source: Rect,
@@ -179,17 +199,134 @@ pub fn transfer_selection(
     polygon: Option<&[Point]>,
     copy: bool,
     transparent_key: Option<Color>,
-) {
-    if !Document::valid_size(source.w, source.h)
-        || dest == (source.x, source.y)
-        || clipped(doc, source).is_none()
-        || polygon.is_some_and(|p| p.len() < 3)
-    {
-        return;
+) -> bool {
+    let target = Rect {
+        x: dest.0,
+        y: dest.1,
+        ..source
+    };
+    scale_selection(doc, source, target, polygon, copy, transparent_key)
+}
+
+fn valid_lasso(rect: Rect, path: &[Point]) -> bool {
+    // Limit both vertex count and active-edge work. A path zigzagging between
+    // extreme Y coordinates must not force hundreds of millions of crossings.
+    if !(3..=16_384).contains(&path.len()) {
+        return false;
     }
-    let mut rgba = doc.copy_rect(source);
+    let top = i64::from(rect.y);
+    let bottom = top + i64::from(rect.h);
+    let mut previous = path[path.len() - 1].1;
+    let mut cost = 0;
+    for &(_, y) in path {
+        let start = i64::from(y.min(previous)).max(top);
+        let end = (i64::from(y.max(previous)) + 1).min(bottom);
+        cost += (end - start).max(0);
+        if cost > 8_388_608 {
+            return false;
+        }
+        previous = y;
+    }
+    true
+}
+
+fn blank_pixels(w: u32, h: u32) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let len = w as usize * h as usize * 4;
+    out.try_reserve_exact(len).ok()?;
+    out.resize(len, 0);
+    Some(out)
+}
+
+/// Sample pixel centres, as in Document::resize_image_nearest. Use the full
+/// source and destination for the transform, but store only their intersections
+/// with the canvas. Clipping must not stretch or shift the remaining pixels.
+fn nearest_region(
+    source: Rect,
+    capture: Rect,
+    rgba: &[u8],
+    dest: Rect,
+    visible: Rect,
+) -> Option<Vec<u8>> {
+    let mut out = blank_pixels(visible.w, visible.h)?;
+    let input = rgba.as_chunks::<4>().0;
+    let nearest = |p: i64, old: u32, new: u32| (2 * p + 1) * i64::from(old) / (2 * i64::from(new));
+    let dx = i64::from(visible.x) - i64::from(dest.x);
+    let dy = i64::from(visible.y) - i64::from(dest.y);
+    let left = i64::from(source.x) - i64::from(capture.x);
+    let top = i64::from(source.y) - i64::from(capture.y);
+    let xs: Vec<_> = (0..visible.w)
+        .map(|x| (left + nearest(dx + i64::from(x), source.w, dest.w)) as usize)
+        .collect();
+    let stride = capture.w as usize;
+    for (y, row) in out
+        .as_chunks_mut::<4>()
+        .0
+        .chunks_exact_mut(visible.w as usize)
+        .enumerate()
+    {
+        let sy = (top + nearest(dy + y as i64, source.h, dest.h)) as usize;
+        if sy >= capture.h as usize {
+            continue;
+        }
+        let line = &input[sy * stride..(sy + 1) * stride];
+        for (pixel, &sx) in row.iter_mut().zip(&xs) {
+            if let Some(&color) = line.get(sx) {
+                *pixel = color;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Resize straight RGBA without interpolating across transparent/keyed edges.
+/// Keep the original buffer during drag so repeated previews never lose detail.
+pub fn scale_pixels(w: u32, h: u32, rgba: &[u8], new_w: u32, new_h: u32) -> Option<Vec<u8>> {
+    if !Document::valid_size(w, h)
+        || !Document::valid_size(new_w, new_h)
+        || rgba.len() != w as usize * h as usize * 4
+    {
+        return None;
+    }
+    let source = Rect {
+        w,
+        h,
+        ..Rect::default()
+    };
+    let dest = Rect {
+        w: new_w,
+        h: new_h,
+        ..Rect::default()
+    };
+    nearest_region(source, source, rgba, dest, dest)
+}
+
+/// Resize or move the active-layer selection, staging all pixels before any
+/// destructive edit. A rejected/fully invisible drop leaves the source intact.
+/// The caller checkpoints once on commit, not for individual previews.
+pub fn scale_selection(
+    doc: &mut Document,
+    source: Rect,
+    dest: Rect,
+    polygon: Option<&[Point]>,
+    copy: bool,
+    transparent_key: Option<Color>,
+) -> bool {
+    if source == dest
+        || !Document::valid_size(source.w, source.h)
+        || !Document::valid_size(dest.w, dest.h)
+    {
+        return false;
+    }
+    let (Some(capture), Some(visible)) = (clipped(doc, source), clipped(doc, dest)) else {
+        return false;
+    };
+    if polygon.is_some_and(|path| !valid_lasso(capture, path)) {
+        return false;
+    }
+    let mut rgba = doc.copy_rect(capture);
     if let Some(path) = polygon {
-        mask_pixels(source, &mut rgba, path);
+        mask_pixels(capture, &mut rgba, path);
     }
     if let Some(key) = transparent_key {
         for pixel in rgba.as_chunks_mut::<4>().0 {
@@ -197,19 +334,59 @@ pub fn transfer_selection(
                 *pixel = [0; 4];
             }
         }
-        if !copy {
-            edit_selection(doc, source, polygon, |line| {
-                for pixel in line {
-                    if pixel[..3] != key[..3] {
-                        *pixel = [0; 4];
-                    }
-                }
-            });
-        }
-    } else if !copy {
-        clear_selection(doc, source, polygon);
     }
-    doc.paste(dest.0, dest.1, source.w, source.h, &rgba);
+    if source != capture || dest != visible {
+        let Some(out) = nearest_region(source, capture, &rgba, dest, visible) else {
+            return false;
+        };
+        rgba = out;
+    } else if (source.w, source.h) != (dest.w, dest.h) {
+        let Some(out) = scale_pixels(source.w, source.h, &rgba, dest.w, dest.h) else {
+            return false;
+        };
+        rgba = out;
+    }
+    if rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+        return false;
+    }
+    if !copy {
+        clear_selection_keyed(doc, capture, polygon, transparent_key);
+    }
+    doc.paste(visible.x, visible.y, visible.w, visible.h, &rgba);
+    true
+}
+
+/// Mirror a lifted selection. Horizontal means left ↔ right, as in Paint.
+pub fn mirror_selection(w: u32, h: u32, rgba: &[u8], horizontal: bool) -> Option<Vec<u8>> {
+    if !Document::valid_size(w, h) || rgba.len() != w as usize * h as usize * 4 {
+        return None;
+    }
+    let mut out = blank_pixels(w, h)?;
+    let src = rgba.as_chunks::<4>().0.chunks_exact(w as usize);
+    let dst = out.as_chunks_mut::<4>().0.chunks_exact_mut(w as usize);
+    if horizontal {
+        for (row, input) in dst.zip(src) {
+            for (p, color) in row.iter_mut().zip(input.iter().rev()) {
+                *p = *color;
+            }
+        }
+    } else {
+        for (row, input) in dst.zip(src.rev()) {
+            row.copy_from_slice(input);
+        }
+    }
+    Some(out)
+}
+
+/// Quarter turns are exact, including the hidden RGB of transparent pixels.
+/// Positive steps turn clockwise. Rotation::new uses exact cardinal values.
+pub fn quarter_turn_selection(
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    turns: i32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    rotate_pixels(w, h, rgba, f64::from(turns.rem_euclid(4)) * 90.0)
 }
 
 /// Local colour-key background removal, not a remote segmentation service.
@@ -488,10 +665,7 @@ pub fn rotate_pixels(w: u32, h: u32, rgba: &[u8], degrees: f64) -> Option<(u32, 
     if rgba.len() != w as usize * h as usize * 4 {
         return None;
     }
-    let n = r.width as usize * r.height as usize * 4;
-    let mut out = Vec::new();
-    out.try_reserve_exact(n).ok()?;
-    out.resize(n, 0);
+    let mut out = blank_pixels(r.width, r.height)?;
     r.apply(rgba.as_chunks::<4>().0, out.as_chunks_mut::<4>().0);
     Some((r.width, r.height, out))
 }
@@ -630,6 +804,231 @@ mod tests {
                 1, 0, 0, 0, 2, 3, 4, 8, 0, 0, 11, 9, 10, 14, 15, 0, 17, 18, 16, 20, 21
             ]
         );
+    }
+
+    #[test]
+    fn scale_overlap_is_one_undo_action_and_keeps_other_layers_intact() {
+        let mut doc = numbered(7, 1);
+        doc.duplicate_layer();
+        doc.layers[0].visible = false;
+        let before = doc.layers.clone();
+        doc.checkpoint();
+        assert!(scale_selection(
+            &mut doc,
+            rect(0, 0, 3, 1),
+            rect(1, 0, 6, 1),
+            None,
+            false,
+            None
+        ));
+        assert_eq!(ids(&doc), [0, 1, 1, 2, 2, 3, 3]);
+        assert_eq!(doc.layers[0], before[0]);
+        let after = doc.layers.clone();
+        assert!(doc.undo());
+        assert_eq!(doc.layers, before);
+        assert!(!doc.can_undo());
+        assert!(doc.redo());
+        assert_eq!(doc.layers, after);
+    }
+
+    #[test]
+    fn scale_mask_holes_and_rgb_key_preserve_every_unselected_pixel() {
+        let mut doc = numbered(11, 8);
+        let source = rect(1, 0, 3, 3);
+        let dest = rect(4, 1, 6, 6);
+        let path = [(1, 0), (3, 0), (1, 2)];
+        let key = [3, 0, 0, 77]; // alpha differs from the original
+        let mut expected = doc.clone();
+        for y in 0..3 {
+            for x in 1..4 {
+                if !polygon_contains(&path, (x, y)) {
+                    continue;
+                }
+                let c = doc.pixel(x, y);
+                if c[..3] == key[..3] {
+                    continue;
+                }
+                put(&mut expected, x as usize, y as usize, CLEAR);
+                for i in 0..2 {
+                    for j in 0..2 {
+                        put(
+                            &mut expected,
+                            (4 + (x - 1) * 2 + i) as usize,
+                            (1 + y * 2 + j) as usize,
+                            c,
+                        );
+                    }
+                }
+            }
+        }
+        assert!(scale_selection(
+            &mut doc,
+            source,
+            dest,
+            Some(&path),
+            false,
+            Some(key)
+        ));
+        assert_eq!(doc.layers, expected.layers);
+    }
+
+    #[test]
+    fn scale_partial_drop_uses_full_extent_and_transparent_source_padding() {
+        let mut doc = numbered(6, 1);
+        assert!(scale_selection(
+            &mut doc,
+            rect(1, 0, 3, 1),
+            rect(-2, 0, 6, 1),
+            None,
+            true,
+            None
+        ));
+        assert_eq!(ids(&doc), [3, 3, 4, 4, 5, 6]);
+        let mut doc = numbered(8, 1);
+        assert!(scale_selection(
+            &mut doc,
+            rect(-1, 0, 3, 1),
+            rect(2, 0, 6, 1),
+            None,
+            true,
+            None
+        ));
+        assert_eq!(ids(&doc), [1, 2, 3, 4, 1, 1, 2, 2]);
+        // Both axes clipped. Compare against staging a padded, uncropped
+        // image first, then pasting it at its original (possibly negative) origin.
+        for source in [rect(-2, -1, 5, 4), rect(0, 0, 4, 3), rect(2, 1, 4, 4)] {
+            for dest in [
+                rect(-1, -1, 7, 5),
+                rect(1, 1, 4, 5),
+                rect(-2, 0, 5, 3),
+                rect(2, -1, 2, 4),
+            ] {
+                let mut doc = numbered(4, 3);
+                let mut expected = doc.clone();
+                let mut crop =
+                    Document::from_rgba(source.w, source.h, doc.copy_rect(source)).unwrap();
+                crop.resize_image_nearest(dest.w, dest.h);
+                expected.paste(dest.x, dest.y, dest.w, dest.h, &crop.layers[0].pixels);
+                scale_selection(&mut doc, source, dest, None, true, None);
+                assert_eq!(doc.layers, expected.layers, "{source:?} -> {dest:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn scale_copy_blends_alpha_and_does_not_bleed_hidden_colours() {
+        let mut doc = Document::new(6, 1);
+        put(&mut doc, 0, 0, [255, 0, 0, 128]);
+        put(&mut doc, 1, 0, [0, 255, 0, 0]);
+        let source = rect(0, 0, 2, 1);
+        let before = doc.copy_rect(source);
+        assert!(scale_selection(
+            &mut doc,
+            source,
+            rect(2, 0, 4, 1),
+            None,
+            true,
+            None
+        ));
+        assert_eq!(doc.copy_rect(source), before);
+        for x in 2..4 {
+            assert_eq!(doc.pixel(x, 0), [255, 127, 127, 255]);
+            assert_eq!(doc.pixel(x + 2, 0), WHITE);
+        }
+    }
+
+    #[test]
+    fn rejected_scale_does_not_erase_anything() {
+        let mut doc = numbered(3, 2);
+        let before = doc.layers.clone();
+        let source = rect(0, 0, 2, 1);
+        let dest = rect(0, 1, 3, 1);
+        for invalid in [
+            source,
+            rect(0, 0, 0, 1),
+            rect(0, 0, u32::MAX, 1),
+            rect(0, 0, 32768, 32768),
+            rect(i32::MIN, 0, 3, 1),
+            rect(0, i32::MAX, 3, 1),
+        ] {
+            assert!(!scale_selection(
+                &mut doc, source, invalid, None, false, None
+            ));
+        }
+        for path in [
+            vec![(0, 0); 2],
+            vec![(0, 0); 16_385],
+            vec![(7, 8), (9, 8), (9, 10)],
+        ] {
+            assert!(!scale_selection(
+                &mut doc,
+                source,
+                dest,
+                Some(&path),
+                false,
+                None
+            ));
+        }
+        let zigzag = [(0, i32::MIN), (1, i32::MAX)].repeat(8192);
+        assert!(!valid_lasso(rect(0, 0, 1, 32768), &zigzag));
+        let mut pixels = vec![255; 32768 * 4];
+        mask_pixels(rect(0, 0, 1, 32768), &mut pixels, &zigzag);
+        assert!(pixels.iter().all(|&b| b == 0));
+        assert!(!transfer_selection(
+            &mut doc,
+            source,
+            (9, 0),
+            None,
+            false,
+            None
+        ));
+        // The only visible output sample matches the transparent key.
+        assert!(!scale_selection(
+            &mut doc,
+            source,
+            rect(-3, 1, 4, 1),
+            None,
+            false,
+            Some([2, 0, 0, 255])
+        ));
+        assert_eq!(doc.layers, before);
+        assert!(!doc.can_undo());
+        assert!(scale_pixels(2, 1, &[0; 7], 2, 2).is_none());
+        assert!(mirror_selection(1, 1, &[0; 5], true).is_none());
+        assert!(quarter_turn_selection(u32::MAX, 2, &[], 1).is_none());
+    }
+
+    #[test]
+    fn floating_transforms_match_image_commands_without_touching_original_rgba() {
+        for (w, h) in [(1, 1), (1, 7), (8, 1), (2, 3), (7, 6)] {
+            let mut doc = numbered(w, h);
+            put(&mut doc, 0, 0, [23, 47, 19, 0]);
+            let input = doc.layers[0].pixels.clone();
+            for horizontal in [false, true] {
+                let mut expected = doc.clone();
+                expected.flip(horizontal);
+                assert_eq!(
+                    mirror_selection(w, h, &input, horizontal).unwrap(),
+                    expected.layers[0].pixels
+                );
+            }
+            for turns in [-1, 0, 1, 2, 3, i32::MIN, i32::MAX] {
+                let mut expected = doc.clone();
+                expected.rotate(turns);
+                let (nw, nh, out) = quarter_turn_selection(w, h, &input, turns).unwrap();
+                assert_eq!((nw, nh), (expected.width, expected.height));
+                assert_eq!(out, expected.layers[0].pixels);
+            }
+            for (nw, nh) in [(1, 1), (3, 7), (15, 2), (4, 9)] {
+                let mut expected = doc.clone();
+                expected.resize_image_nearest(nw, nh);
+                assert_eq!(
+                    scale_pixels(w, h, &input, nw, nh).unwrap(),
+                    expected.layers[0].pixels
+                );
+            }
+            assert_eq!(input, doc.layers[0].pixels);
+        }
     }
 
     #[test]

@@ -247,7 +247,8 @@ def main():
             outputs.append(appimage(work, binary, args.tool_dir))
         if args.format != "appimage":
             outputs.append(flatpak(work, binary))
-        sums = work / ("SHA256SUMS" if args.format == "both" else f"SHA256SUMS.{args.format}")
+        format_suffix = "" if args.format == "both" else f".{args.format}"
+        sums = work / f"SHA256SUMS-{VERSION}-{ARCH}{format_suffix}"
         sums.write_text("".join(f"{sha(p)}  {p.name}\n" for p in outputs), encoding="utf-8")
         publish([*outputs, sums], args.output.resolve())
 

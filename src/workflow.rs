@@ -1,8 +1,19 @@
+#[path = "inline_text.rs"]
+pub(crate) mod inline_text;
+
 use super::*;
 use std::path::Path;
 
 pub(super) type Continuation = Box<dyn FnOnce(&Rc<Editor>)>;
 pub(super) const BACKGROUND: &str = "Фон · RPaint";
+
+// Keep the native chooser alive until its response, including when a portal
+// supplies the dialog. Only one file operation may own the editor at a time.
+#[derive(Clone)]
+pub(super) enum FileDialog {
+    Question(gtk::MessageDialog),
+    Chooser(gtk::FileChooserNative),
+}
 
 pub(super) fn blank(w: u32, h: u32) -> Document {
     let mut doc = Document::new(w, h);
@@ -67,7 +78,75 @@ impl Editor {
             _ => {}
         }
     }
+    pub(super) fn file_dialog_active(&self) -> bool {
+        let active = self.file_dialog.borrow().clone();
+        match active {
+            Some(FileDialog::Question(d)) => d.present(),
+            Some(FileDialog::Chooser(d)) => {
+                if !d.is_visible() {
+                    d.show();
+                }
+            }
+            None => return false,
+        }
+        true
+    }
+
+    fn ask(
+        self: &Rc<Self>,
+        dialog: gtk::MessageDialog,
+        respond: impl FnOnce(&Rc<Self>, gtk::ResponseType) + 'static,
+    ) {
+        let once = RefCell::new(Some(respond));
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(move |d, r| {
+            // GtkDialog::close would emit a nested DeleteEvent response,
+            // stealing the pending action from the original button click.
+            let Some(respond) = once.take() else { return };
+            d.destroy();
+            if let Some(ed) = weak.upgrade() {
+                ed.file_dialog.take();
+                respond(&ed, r);
+            }
+        });
+        self.file_dialog
+            .replace(Some(FileDialog::Question(dialog.clone())));
+        dialog.present();
+    }
+
+    fn choose(
+        self: &Rc<Self>,
+        dialog: gtk::FileChooserNative,
+        accept: impl FnOnce(&Rc<Self>, PathBuf, Option<glib::GString>) + 'static,
+    ) {
+        dialog.set_modal(true);
+        let once = RefCell::new(Some(accept));
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(move |d, r| {
+            let Some(accept) = once.take() else { return };
+            let path = d.file().and_then(|f| f.path());
+            let filter = d.filter().and_then(|f| f.name());
+            d.destroy();
+            let Some(ed) = weak.upgrade() else { return };
+            ed.file_dialog.take();
+            if r == gtk::ResponseType::Accept {
+                if let Some(path) = path {
+                    accept(&ed, path, filter);
+                } else {
+                    ed.error("Файл недоступен", "Выберите файл на этом компьютере.");
+                }
+            }
+        });
+        self.file_dialog
+            .replace(Some(FileDialog::Chooser(dialog.clone())));
+        dialog.show();
+    }
+
     pub(super) fn guard(self: &Rc<Self>, then: Continuation) {
+        if self.file_dialog_active() {
+            return;
+        }
+        self.commit_inline();
         self.finish_paste();
         if !self.state.borrow().dirty {
             then(self);
@@ -86,31 +165,22 @@ impl Editor {
             ("Сохранить", gtk::ResponseType::Accept),
         ]);
         d.set_default_response(gtk::ResponseType::Accept);
-        let once = RefCell::new(Some(then));
-        let weak = Rc::downgrade(self);
-        d.connect_response(move |d, r| {
-            d.close();
-            let (Some(ed), Some(f)) = (weak.upgrade(), once.borrow_mut().take()) else {
-                return;
-            };
-            match r {
-                gtk::ResponseType::Accept => ed.save_then(false, false, Some(f)),
-                gtk::ResponseType::Reject => f(&ed),
-                _ => {}
-            }
+        self.ask(d, move |ed, r| match r {
+            gtk::ResponseType::Accept => ed.save_then(false, false, Some(then)),
+            gtk::ResponseType::Reject => then(ed),
+            _ => {}
         });
-        d.present();
     }
     fn error(&self, heading: &str, detail: &str) {
         let dlg = gtk::MessageDialog::builder()
             .transient_for(&self.ui().window)
             .modal(true)
             .message_type(gtk::MessageType::Error)
-            .buttons(gtk::ButtonsType::Close)
             .text(heading)
             .secondary_text(detail)
             .build();
-        dlg.connect_response(|d, _| d.close());
+        dlg.add_button("Закрыть", gtk::ResponseType::Close);
+        dlg.connect_response(|d, _| d.destroy());
         dlg.present();
     }
     pub(super) fn open_path(self: &Rc<Self>, path: PathBuf) {
@@ -164,18 +234,7 @@ impl Editor {
             Some("Отмена"),
         );
         Self::filters(&d, false, "");
-        let weak = Rc::downgrade(self);
-        d.connect_response(move |d, r| {
-            let path = d.file().and_then(|f| f.path());
-            d.destroy();
-            if r != gtk::ResponseType::Accept {
-                return;
-            }
-            let Some(ed) = weak.upgrade() else { return };
-            let Some(path) = path else {
-                ed.error("Файл недоступен", "Выберите файл на этом компьютере.");
-                return;
-            };
+        self.choose(d, move |ed, path, _| {
             if paste {
                 match files::open(&path) {
                     Ok(doc) => ed.insert_pixels(doc.width, doc.height, &doc.flatten()),
@@ -185,7 +244,6 @@ impl Editor {
                 ed.open_path(path);
             }
         });
-        d.show();
     }
     fn save_then(self: &Rc<Self>, always_dialog: bool, project: bool, then: Option<Continuation>) {
         let (current, layered) = {
@@ -230,55 +288,69 @@ impl Editor {
             Some("Отмена"),
         );
         Self::filters(&d, true, preferred);
-        d.set_current_name(&format!(
-            "{name}{}.{preferred}",
-            if duplicate { " — копия" } else { "" }
-        ));
         let default = preferred.to_ascii_lowercase();
         let proposed = format!(
             "{name}{}.{preferred}",
             if duplicate { " — копия" } else { "" }
         );
-        let after = RefCell::new(then);
-        let weak = Rc::downgrade(self);
-        d.connect_response(move |d,r|{
-            let path=d.file().and_then(|f|f.path());
-            let filtername=d.filter().and_then(|f|f.name());
-            d.destroy();
-            if r!=gtk::ResponseType::Accept{return;}
-            let Some(ed)=weak.upgrade()else{return};
-            let Some(mut out)=path else{ed.error("Папка недоступна","Выберите локальный файл.");return;};
-            let ext=filtername.as_ref().and_then(|n|files::FORMATS.iter().find(|f|f.0==n.as_str())).map(|t|t.1[0]).unwrap_or(&default);
-            let unchanged=out.file_name().is_some_and(|n|n==std::ffi::OsStr::new(&proposed));
-            let portal=std::env::var_os("FLATPAK_ID").is_some()||out.starts_with(glib::user_runtime_dir().join("doc"));
-            let appended=out.extension().is_none()||unchanged&&ext!=default;
+        d.set_current_name(&proposed);
+        self.choose(d, move |ed, mut out, filtername| {
+            let ext = filtername
+                .as_ref()
+                .and_then(|n| files::FORMATS.iter().find(|f| f.0 == n.as_str()))
+                .map(|t| t.1[0])
+                .unwrap_or(&default);
+            let unchanged = out.file_name().is_some_and(|n| n == std::ffi::OsStr::new(&proposed));
+            let portal = std::env::var_os("FLATPAK_ID").is_some() ||
+                out.starts_with(glib::user_runtime_dir().join("doc"));
+            let appended = out.extension().is_none() || unchanged && ext != default;
             if appended {
                 if portal {
-                    ed.error("Укажите расширение","В файловом диалоге введите полное имя с расширением выбранного формата.");return;
+                    ed.error("Укажите расширение","В файловом диалоге введите полное имя с расширением выбранного формата.");
+                    return;
                 }
                 out.set_extension(ext);
             }
             if duplicate && current.as_ref().is_some_and(|p|same_path(p,&out)) {
-                ed.error("Исходник не перезаписан","Оригинал содержит данные, которые нельзя сохранить в текущем виде. Выберите другое имя для редактируемой копии.");return;
+                ed.error("Исходник не перезаписан","Оригинал содержит данные, которые нельзя сохранить в текущем виде. Выберите другое имя для редактируемой копии.");
+                return;
             }
-            let flatten=layered&&raster(&out);
-            let overwrite=appended&&out.exists();
-            let after=after.borrow_mut().take();
-            if flatten||overwrite{
-                let question=gtk::MessageDialog::builder().transient_for(&ed.ui().window).modal(true)
-                    .message_type(gtk::MessageType::Warning)
-                    .text(if overwrite{"Заменить существующий файл?"}else{"Экспортировать без слоёв?"})
-                    .secondary_text(if flatten{"Скрытые слои не попадут в экспорт. Для редактирования слоёв сохраните проект .rpaint."}else{"Файл с этим расширением уже существует."}).build();
-                question.add_buttons(&[("Отмена",gtk::ResponseType::Cancel),("Сохранить",gtk::ResponseType::Accept)]);
-                let once=RefCell::new(Some((out,after)));
-                let weak=Rc::downgrade(&ed);
-                question.connect_response(move |q,r|{
-                    q.close();if r==gtk::ResponseType::Accept
-                        && let (Some(ed),Some((out,after)))=(weak.upgrade(),once.borrow_mut().take()) {ed.write(out,after,flatten);}
-                });question.present();
-            }else{ed.write(out,after,false);}
+            let flatten = layered && raster(&out);
+            let overwrite = appended && out.exists();
+            if !flatten && !overwrite {
+                ed.write(out, then, false);
+                return;
+            }
+            let discard_layers = flatten && then.is_some();
+            let detail = if discard_layers {
+                "Сохранятся только видимые слои в одном изображении. Изменения в слоях будут потеряны. Чтобы оставить их, отмените действие и сохраните проект .rpaint."
+            } else if flatten {
+                "Скрытые слои не попадут в экспорт. Для редактирования слоёв сохраните проект .rpaint."
+            } else {
+                "Файл с этим расширением уже существует."
+            };
+            let question = gtk::MessageDialog::builder()
+                .transient_for(&ed.ui().window)
+                .modal(true)
+                .message_type(gtk::MessageType::Warning)
+                .text(if overwrite {
+                    "Заменить существующий файл?"
+                } else {
+                    "Экспортировать без слоёв?"
+                })
+                .secondary_text(detail)
+                .build();
+            question.add_buttons(&[
+                ("Отмена", gtk::ResponseType::Cancel),
+                (if discard_layers { "Сохранить без слоёв" } else { "Сохранить" }, gtk::ResponseType::Accept),
+            ]);
+            question.set_default_response(gtk::ResponseType::Cancel);
+            ed.ask(question, move |ed, r| {
+                if r == gtk::ResponseType::Accept {
+                    ed.write(out, then, flatten);
+                }
+            });
         });
-        d.show();
     }
     fn write(self: &Rc<Self>, out: PathBuf, then: Option<Continuation>, export_only: bool) {
         let result = files::save(&out, &self.state.borrow().doc);
@@ -291,12 +363,9 @@ impl Editor {
                 }
                 self.refresh();
                 if let Some(then) = then {
-                    if export_only {
-                        // A flattened copy does not save the layered document.
-                        self.save_then(true, true, Some(then));
-                    } else {
-                        then(self);
-                    }
+                    // A destructive continuation after a flattened export is
+                    // only allowed by the explicit “Сохранить без слоёв” prompt.
+                    then(self);
                 }
             }
             Err(err) => self.error("Не удалось сохранить файл", &err),
@@ -479,7 +548,7 @@ impl Editor {
                     });
                 }
             }
-            d.close();
+            d.destroy();
         });
         dlg.present();
     }
@@ -526,7 +595,7 @@ impl Editor {
             let q = dlg.rgba();
             let b = |x: f32| (x * 255.).round() as u8;
             let c = [b(q.red()), b(q.green()), b(q.blue()), b(q.alpha())];
-            dlg.close();
+            dlg.destroy();
             if ret != gtk::ResponseType::Ok {
                 return;
             }
@@ -635,7 +704,7 @@ impl Editor {
         let weak = Rc::downgrade(self);
         d.connect_response(move |dlg, ret| {
             if ret != gtk::ResponseType::Accept {
-                dlg.close();
+                dlg.destroy();
                 return;
             }
             if let Some(ed) = weak.upgrade() {
@@ -648,14 +717,14 @@ impl Editor {
                     (width.value_as_int() as u32, height.value_as_int() as u32)
                 };
                 if !fits(&ed.state.borrow().doc, pair.0, pair.1) {
-                    dlg.close();
+                    dlg.destroy();
                     ed.error(
                         "Слишком большой холст",
                         "Уменьшите размеры или число слоёв.",
                     );
                     return;
                 }
-                dlg.close();
+                dlg.destroy();
                 if pair != (w, h) {
                     ed.state.borrow_mut().selection = None;
                     ed.change_doc(|doc| {
@@ -671,7 +740,7 @@ impl Editor {
                     });
                 }
             } else {
-                dlg.close();
+                dlg.destroy();
             }
         });
         d.present();
@@ -707,7 +776,7 @@ impl Editor {
         }
         let weak = Rc::downgrade(self);
         d.connect_response(move |d, r| {
-            d.close();
+            d.destroy();
             if r != gtk::ResponseType::Accept {
                 return;
             }
@@ -723,13 +792,15 @@ impl Editor {
                 {
                     let dx = sel.area.x + (sel.area.w as i32 - w as i32) / 2;
                     let dy = sel.area.y + (sel.area.h as i32 - h as i32) / 2;
+                    let area = Rect { x: dx, y: dy, w, h };
+                    if !canvas_selection::shows_pixels(&s.doc, area, &pix) {
+                        return;
+                    }
+                    let key = s.transparent_selection.then_some(s.secondary);
                     s.doc.checkpoint();
-                    edit::clear_selection(&mut s.doc, sel.area, sel.path.as_deref());
+                    edit::clear_selection_keyed(&mut s.doc, sel.area, sel.path.as_deref(), key);
                     s.doc.paste(dx, dy, w, h, &pix);
-                    s.selection = Some(Selection {
-                        area: Rect { x: dx, y: dy, w, h },
-                        path: None,
-                    });
+                    s.selection = sel.path.is_none().then_some(Selection { area, path: None });
                     s.changed();
                     drop(s);
                     ed.refresh();
@@ -769,78 +840,6 @@ impl Editor {
         });
         d.present();
     }
-    pub(super) fn text_dialog(self: &Rc<Self>, origin: Point) {
-        let d = self.dialog("Текст", "Вставить");
-        d.set_default_width(500);
-        let bx = dialog_box(&d);
-        let font = gtk::FontButton::new();
-        font.set_font("Sans 22");
-        bx.append(&field("Шрифт и размер", &font));
-        let options = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let bold = gtk::CheckButton::with_label("Жирный");
-        let italic = gtk::CheckButton::with_label("Курсив");
-        let under = gtk::CheckButton::with_label("Подчеркнуть");
-        let bg = gtk::CheckButton::with_label("Фон");
-        for w in [&bold, &italic, &under, &bg] {
-            options.append(w);
-        }
-        bx.append(&options);
-        let align = gtk::DropDown::from_strings(&["Слева", "По центру", "Справа"]);
-        bx.append(&field("Выравнивание", &align));
-        let view = gtk::TextView::new();
-        view.set_wrap_mode(gtk::WrapMode::WordChar);
-        let scroll = gtk::ScrolledWindow::builder()
-            .min_content_height(128)
-            .child(&view)
-            .build();
-        bx.append(&scroll);
-        gtk::prelude::GtkWindowExt::set_focus(&d, Some(&view));
-        let weak = Rc::downgrade(self);
-        d.connect_response(move |d, r| {
-            d.close();
-            if r != gtk::ResponseType::Accept {
-                return;
-            }
-            let Some(ed) = weak.upgrade() else { return };
-            let b = view.buffer();
-            let text = b.text(&b.start_iter(), &b.end_iter(), true);
-            if text.is_empty() {
-                return;
-            }
-            let (colors, ww, hh) = {
-                let s = ed.state.borrow();
-                (
-                    (s.primary, s.secondary),
-                    s.doc.width as i32 - origin.0,
-                    s.doc.height as i32 - origin.1,
-                )
-            };
-            let mut desc = font
-                .font_desc()
-                .unwrap_or_else(|| gtk::pango::FontDescription::from_string("Sans 22"));
-            if bold.is_active() {
-                desc.set_weight(gtk::pango::Weight::Bold);
-            }
-            if italic.is_active() {
-                desc.set_style(gtk::pango::Style::Italic);
-            }
-            let style = TextStyle {
-                desc: &desc,
-                underline: under.is_active(),
-                alignment: match align.selected() {
-                    1 => gtk::pango::Alignment::Center,
-                    2 => gtk::pango::Alignment::Right,
-                    _ => gtk::pango::Alignment::Left,
-                },
-                fg: colors.0,
-                bg: bg.is_active().then_some(colors.1),
-            };
-            if let Some((w, h, bytes)) = text_pixels(&text, ww, hh, style) {
-                ed.change_doc(|doc| doc.paste(origin.0, origin.1, w, h, &bytes));
-            }
-        });
-        d.present();
-    }
     #[allow(deprecated)]
     fn print_document(&self) {
         let s = self.state.borrow();
@@ -868,6 +867,14 @@ impl Editor {
     }
 }
 fn needs_project(doc: &Document) -> bool {
+    if doc
+        .layers
+        .iter()
+        .enumerate()
+        .any(|(i, l)| !l.visible && (i != 0 || !has_background(doc)))
+    {
+        return true;
+    }
     if doc.layers.len() <= 1 {
         return false;
     }
@@ -934,7 +941,11 @@ fn text_pixels(text: &str, ww: i32, hh: i32, style: TextStyle<'_>) -> Option<(u3
         layout.set_attributes(Some(&attrs));
     }
     let natural = layout.pixel_size().0;
-    let width = (natural + 4).min(ww).max(1);
+    let width = if style.alignment == gtk::pango::Alignment::Left {
+        (natural + 4).min(ww).max(1)
+    } else {
+        ww.max(1)
+    };
     layout.set_width((width - 2).max(1) * gtk::pango::SCALE);
     let h = (layout.pixel_size().1 + 4).min(hh).max(1);
     let mut image = cairo::ImageSurface::create(cairo::Format::ARgb32, width, h).ok()?;
@@ -982,5 +993,17 @@ mod tests {
         assert!(!needs_project(&d));
         d.add_layer();
         assert!(needs_project(&d));
+    }
+    #[test]
+    fn hidden_painted_layers_are_saved_as_a_project() {
+        let mut raster = Document::new(4, 4);
+        raster.toggle_layer(0);
+        assert!(needs_project(&raster));
+        let mut drawing = blank(4, 4);
+        drawing.toggle_layer(1);
+        assert!(needs_project(&drawing));
+        drawing.toggle_layer(1);
+        drawing.toggle_layer(0);
+        assert!(!needs_project(&drawing));
     }
 }

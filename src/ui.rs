@@ -1964,12 +1964,14 @@ pub fn build(app: &gtk::Application, on: On) -> Ui {
             area.queue_draw();
         }
     });
+    let text_overlay = gtk::Overlay::new();
+    text_overlay.set_child(Some(&canvas));
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Automatic)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
         .hexpand(true)
         .vexpand(true)
-        .child(&canvas)
+        .child(&text_overlay)
         .build();
     scroller.set_widget_name("rp-scroller");
     work.append(&scroller);

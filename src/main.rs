@@ -1,6 +1,9 @@
+mod canvas_input;
+mod canvas_selection;
 mod edit;
 mod engine;
 mod files;
+mod selection_geometry;
 mod ui;
 mod workflow;
 
@@ -54,6 +57,14 @@ enum Drag {
         start: Point,
         original: Rect,
     },
+    ResizeRegion {
+        source: Selection,
+        start: Point,
+        handle: selection_geometry::Handle,
+        target: Rect,
+        floating: bool,
+        preview: Option<cairo::ImageSurface>,
+    },
     Canvas {
         horizontal: bool,
         vertical: bool,
@@ -82,7 +93,6 @@ struct State {
     dirty: bool,
     revision: u64,
     layer_signature: Option<(usize, Vec<(String, bool)>)>,
-    closing: bool,
 }
 impl Default for State {
     fn default() -> Self {
@@ -107,7 +117,6 @@ impl Default for State {
             dirty: false,
             revision: 0,
             layer_signature: None,
-            closing: false,
         }
     }
 }
@@ -143,6 +152,7 @@ impl State {
 struct Editor {
     ui: OnceCell<ui::Ui>,
     state: RefCell<State>,
+    file_dialog: RefCell<Option<workflow::FileDialog>>,
 }
 impl Editor {
     fn ui(&self) -> &ui::Ui {
@@ -152,6 +162,7 @@ impl Editor {
         let editor = Rc::new(Self {
             ui: OnceCell::new(),
             state: RefCell::new(State::default()),
+            file_dialog: RefCell::default(),
         });
         let weak = Rc::downgrade(&editor);
         let ui = ui::build(
@@ -175,6 +186,7 @@ impl Editor {
                 ed.paint(ctx, w, h)
             }
         });
+        self.wire_file_drop();
         u.canvas.set_focusable(true);
         let drag = gtk::GestureDrag::new();
         drag.set_button(0);
@@ -237,9 +249,9 @@ impl Editor {
             {
                 if let Some(ed) = weak.upgrade() {
                     if dy < 0.0 {
-                        ed.zoom_step(true)
+                        ed.zoom_anchored(true)
                     } else if dy > 0.0 {
-                        ed.zoom_step(false)
+                        ed.zoom_anchored(false)
                     }
                 }
                 glib::Propagation::Stop
@@ -251,6 +263,7 @@ impl Editor {
         let weak = Rc::downgrade(self);
         u.zoom.connect_value_changed(move |z| {
             if let Some(ed) = weak.upgrade() {
+                ed.commit_inline();
                 ed.state.borrow_mut().zoom = z.value() / 100.0;
                 ed.refresh();
             }
@@ -262,32 +275,19 @@ impl Editor {
             let Some(ed) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
+            if ed.ui().canvas.has_css_class("rp-text-editing") {
+                return glib::Propagation::Proceed;
+            }
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
-            let key = if ctrl && k.to_unicode().is_some_and(|c| !c.is_ascii()) {
-                gdk::Display::default()
-                    .and_then(|d| d.map_keycode(code))
-                    .and_then(|entries| {
-                        entries
-                            .into_iter()
-                            .map(|(_, key)| key.to_lower())
-                            .find(|key| key.to_unicode().is_some_and(|c| c.is_ascii_alphabetic()))
-                    })
-                    .or_else(|| {
-                        k.to_lower().to_unicode().and_then(|c| {
-                            "йцукенгшщзхъфывапролджэячсмитьбю"
-                                .chars()
-                                .position(|v| v == c)
-                                .and_then(|i| "qwertyuiop[]asdfghjkl;'zxcvbnm,.".chars().nth(i))
-                                .and_then(|v| gdk::Key::from_name(v.to_string()))
-                        })
-                    })
-                    .unwrap_or(k.to_lower())
+            let key = if ctrl {
+                workflow::inline_text::shortcut_key(k, code)
             } else {
                 k.to_lower()
             };
             let action = match (key, ctrl, shift) {
                 (gdk::Key::n, true, false) => "new",
+                (gdk::Key::q, true, false) => "quit",
                 (gdk::Key::o, true, false) => "open",
                 (gdk::Key::s, true, false) => "save",
                 (gdk::Key::s, true, true) | (gdk::Key::F12, false, _) => "save-as",
@@ -334,15 +334,16 @@ impl Editor {
             let Some(ed) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            if ed.state.borrow().closing
-                || (!ed.state.borrow().dirty && ed.state.borrow().floating.is_none())
-            {
+            if ed.file_dialog_active() {
+                return glib::Propagation::Stop;
+            }
+            ed.commit_inline();
+            if !ed.state.borrow().dirty && ed.state.borrow().floating.is_none() {
                 return glib::Propagation::Proceed;
             }
-            ed.guard(Box::new(|ed| {
-                ed.state.borrow_mut().closing = true;
-                ed.ui().window.close();
-            }));
+            // The close request has already been handled. Only destroy this window
+            // once the user discards changes or a requested save has succeeded.
+            ed.guard(Box::new(|ed| ed.ui().window.destroy()));
             glib::Propagation::Stop
         });
     }
@@ -491,6 +492,10 @@ impl Editor {
         self.ui().zoom.set_value(val);
     }
     fn action(self: &Rc<Self>, a: &str) {
+        if self.file_dialog_active() {
+            return;
+        }
+        self.commit_inline();
         if let Some((kind, hex)) = a.split_once(':') {
             match kind {
                 "primary" | "secondary" => {
@@ -524,6 +529,11 @@ impl Editor {
                 }
                 "commit-paste" => {
                     self.finish_paste();
+                    self.refresh();
+                    return;
+                }
+                "rotate-right" | "rotate-left" | "flip-horizontal" | "flip-vertical" => {
+                    self.rotate_or_reflect(a);
                     self.refresh();
                     return;
                 }
@@ -604,13 +614,7 @@ impl Editor {
                 });
             }
             "rotate-right" | "rotate-left" | "flip-horizontal" | "flip-vertical" => {
-                self.state.borrow_mut().selection = None;
-                self.change_doc(|d| match a {
-                    "rotate-right" => d.rotate(1),
-                    "rotate-left" => d.rotate(-1),
-                    "flip-horizontal" => d.flip(true),
-                    _ => d.flip(false),
-                });
+                self.rotate_or_reflect(a)
             }
             "swap-colors" => {
                 let mut s = self.state.borrow_mut();
@@ -706,8 +710,18 @@ impl Editor {
         }
     }
     fn begin(self: &Rc<Self>, x: f64, y: f64, secondary: bool, mods: gdk::ModifierType) {
+        self.commit_inline();
         let mut s = self.state.borrow_mut();
         let p = doc_point(&s, x, y);
+        if !secondary
+            && matches!(s.tool.as_str(), "select" | "select-free")
+            && let Some(drag) = self.resizing_region(&s, x, y, p)
+        {
+            s.drag = Some(drag);
+            drop(s);
+            self.ui().canvas.queue_draw();
+            return;
+        }
         if let Some(area) = s.floating.as_ref().map(|f| f.area) {
             if !secondary && contains(area, p) {
                 s.drag = Some(Drag::Position {
@@ -761,7 +775,7 @@ impl Editor {
             }
             "text" if in_doc => {
                 drop(s);
-                self.text_dialog(p);
+                self.inline_text(p);
                 return;
             }
             "polygon" if in_doc => {
@@ -890,6 +904,18 @@ impl Editor {
                     path: None,
                 });
             }
+            Drag::ResizeRegion {
+                source,
+                start,
+                handle,
+                target,
+                ..
+            } => {
+                let rect = selection_geometry::drag_extent(source.area, *handle, *start, p, lock);
+                if Document::valid_size(rect.w, rect.h) {
+                    *target = rect;
+                }
+            }
             Drag::Canvas { end, .. } => {
                 *end = (
                     p.0.clamp(1, engine::MAX_SIDE as i32),
@@ -954,25 +980,34 @@ impl Editor {
                 dst.y += dy;
                 let key = s.transparent_selection.then_some(s.secondary);
                 s.doc.checkpoint();
-                edit::transfer_selection(
+                if edit::transfer_selection(
                     &mut s.doc,
                     source.area,
                     (dst.x, dst.y),
                     source.path.as_deref(),
                     copy,
                     key,
-                );
-                s.selection = Some(Selection {
-                    area: dst,
-                    path: source.path.map(|mut ps| {
-                        for p in &mut ps {
-                            p.0 += dx;
-                            p.1 += dy;
-                        }
-                        ps
-                    }),
-                });
-                s.changed();
+                ) {
+                    s.selection = Some(Selection {
+                        area: dst,
+                        path: source.path.map(|mut ps| {
+                            for p in &mut ps {
+                                p.0 += dx;
+                                p.1 += dy;
+                            }
+                            ps
+                        }),
+                    });
+                    s.changed();
+                }
+            }
+            Some(Drag::ResizeRegion {
+                source,
+                target,
+                floating,
+                ..
+            }) => {
+                self.install_scaled_region(&mut s, source, target, floating);
             }
             Some(Drag::Canvas {
                 horizontal,
@@ -1130,6 +1165,23 @@ impl Editor {
                     dash_rect(c, area, z);
                 }
             }
+            Some(Drag::ResizeRegion {
+                source,
+                target,
+                floating,
+                preview,
+                ..
+            }) => {
+                canvas_selection::paint_scaled_region(
+                    c,
+                    source,
+                    *target,
+                    *floating,
+                    preview.as_ref(),
+                    z,
+                    dark,
+                );
+            }
             _ => {
                 if let Some(sel) = s.selection.as_ref().filter(|_| s.floating.is_none()) {
                     if let Some(points) = &sel.path {
@@ -1137,6 +1189,7 @@ impl Editor {
                     } else {
                         dash_rect(c, sel.area, z);
                     }
+                    selection_geometry::handles(c, sel.area, z);
                 }
             }
         }
@@ -1147,7 +1200,11 @@ impl Editor {
             }
             dash_path(c, &p, z, 0, 0, false);
         }
-        if let Some(f) = &s.floating {
+        if let Some(f) = s
+            .floating
+            .as_ref()
+            .filter(|_| !matches!(s.drag, Some(Drag::ResizeRegion { .. })))
+        {
             if let Some(surf) = &f.preview {
                 let _ = c.save();
                 c.scale(z, z);
@@ -1157,6 +1214,7 @@ impl Editor {
                 let _ = c.restore();
             }
             dash_rect(c, f.area, z);
+            selection_geometry::handles(c, f.area, z);
         }
         let _ = c.restore();
         c.set_source_rgba(0.34, 0.37, 0.44, 0.4);
