@@ -11,6 +11,7 @@ mod recovery;
 mod selection_geometry;
 mod shape_tool;
 mod ui;
+mod view_prefs;
 mod workflow;
 
 use engine::{Brush, Color, Document, Rect, Shape};
@@ -598,6 +599,11 @@ impl Editor {
     }
     fn action(self: &Rc<Self>, a: &str) {
         if self.file_dialog_active() {
+            return;
+        }
+        // A view change must not accept a draft, a floating paste or live text.
+        if a == "zoom-exact" {
+            self.zoom_dialog();
             return;
         }
         if matches!(a, "recent" | "recover") {

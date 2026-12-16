@@ -109,7 +109,7 @@ impl Editor {
         true
     }
 
-    fn ask(
+    pub(super) fn ask(
         self: &Rc<Self>,
         dialog: gtk::MessageDialog,
         respond: impl FnOnce(&Rc<Self>, gtk::ResponseType) + 'static,

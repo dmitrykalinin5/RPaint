@@ -863,6 +863,19 @@ fn paint_glyph(c: &cairo::Context, name: &str, fg: gdk::RGBA) {
             path(&[(9., 9.), (15., 15.)]);
             path(&[(9., 15.), (15., 9.)]);
         }
+        "toggle-ribbon" => {
+            c.rectangle(2., 4., 20., 16.);
+            finish();
+            path(&[(2., 11.), (22., 11.)]);
+            for x in [6., 10., 14.] {
+                path(&[(x, 7.), (x, 8.)]);
+            }
+        }
+        "zoom-exact" => {
+            path(&[(5., 20.), (19., 4.)]);
+            circle(7., 7., 3.);
+            circle(17., 17., 3.);
+        }
         "zoom-100" => {
             circle(12., 12., 9.);
             path(&[(9., 9.), (12., 6.5), (12., 17.)]);
@@ -944,7 +957,7 @@ fn menu(
     items: &[Action],
     class: &str,
 ) -> gtk::MenuButton {
-    menu_with_items(on, name, label, child, items, class, |_, _| {})
+    menu_with_items(on, name, label, child, items, class, |_, _, _| {})
 }
 fn menu_with_items(
     on: &On,
@@ -953,7 +966,7 @@ fn menu_with_items(
     child: Option<&gtk::Widget>,
     items: &[Action],
     class: &str,
-    mut register: impl FnMut(&str, &gtk::Button),
+    mut register: impl FnMut(&str, &gtk::Button, &gtk::Label),
 ) -> gtk::MenuButton {
     let m = gtk::MenuButton::builder()
         .has_frame(false)
@@ -1008,7 +1021,7 @@ fn menu_with_items(
             }
             send(key);
         });
-        register(key, &b);
+        register(key, &b, &title);
         list.append(&b);
     }
     m
@@ -1052,6 +1065,96 @@ fn style_menu(on: &On, default: &'static str, label: &str, items: &[Action]) -> 
     )
 }
 const SEP: Action = ("", "", "");
+fn ribbon_action(open: bool) -> &'static str {
+    if open {
+        "Свернуть панель инструментов"
+    } else {
+        "Показать панель инструментов"
+    }
+}
+
+/// A view-only command: bypass Editor::action, which accepts draft edits.
+fn ribbon_toggle(win: &gtk::ApplicationWindow, ribbon: &gtk::Box) -> gtk::Button {
+    let open = !crate::view_prefs::ribbon_collapsed();
+    ribbon.set_visible(open);
+    let direction = Rc::new(Cell::new(if open { "up" } else { "down" }));
+    let arrow = glyph_key(direction.clone(), 17);
+    let toggle = button(&arrow, "collapse", ribbon_action(open), "rp-quick");
+    let sync = move |b: &gtk::Button, open: bool| {
+        let label = ribbon_action(open);
+        direction.set(if open { "up" } else { "down" });
+        arrow.queue_draw();
+        set_class(b, "chosen", !open);
+        b.set_tooltip_text(Some(&format!("{label} (Ctrl+F1)")));
+        b.update_property(&[
+            gtk::accessible::Property::Label(label),
+            gtk::accessible::Property::KeyShortcuts("Control+F1"),
+        ]);
+        b.update_state(&[gtk::accessible::State::Expanded(Some(open))]);
+    };
+    sync(&toggle, open);
+    let pane = ribbon.downgrade();
+    let window = win.downgrade();
+    toggle.connect_clicked(move |b| {
+        let (Some(pane), Some(window)) = (pane.upgrade(), window.upgrade()) else {
+            return;
+        };
+        let open = !pane.get_visible();
+        if let Some(focus) = gtk::prelude::RootExt::focus(&window) {
+            // Close only a menu; a text draft may also use a popover.
+            if let Some(menu) = focus
+                .ancestor(gtk::MenuButton::static_type())
+                .and_downcast::<gtk::MenuButton>()
+            {
+                menu.popdown();
+            }
+            if !open && focus.is_ancestor(&pane) {
+                b.grab_focus();
+            }
+        }
+        pane.set_visible(open);
+        sync(b, open);
+        if let Err(e) = crate::view_prefs::set_ribbon_collapsed(!open) {
+            eprintln!("Не удалось сохранить вид панели инструментов: {e}");
+        }
+    });
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    // Ignore auto-repeat without a timer. A release can be lost on Alt+Tab.
+    let held = Rc::new(Cell::new(false));
+    let released = held.clone();
+    keys.connect_key_released(move |_, key, _, _| {
+        if key == gdk::Key::F1 {
+            released.set(false);
+        }
+    });
+    let lost_focus = held.clone();
+    win.connect_is_active_notify(move |_| lost_focus.set(false));
+    let button = toggle.downgrade();
+    keys.connect_key_pressed(move |_, key, _, mods| {
+        if key != gdk::Key::F1
+            || mods & gtk::accelerator_get_default_mod_mask() != gdk::ModifierType::CONTROL_MASK
+        {
+            return glib::Propagation::Proceed;
+        }
+        if held.replace(true) {
+            return glib::Propagation::Stop;
+        }
+        // Never move the workspace beneath an in-progress pointer gesture.
+        if !mods.intersects(
+            gdk::ModifierType::BUTTON1_MASK
+                | gdk::ModifierType::BUTTON2_MASK
+                | gdk::ModifierType::BUTTON3_MASK,
+        ) && let Some(b) = button.upgrade()
+        {
+            b.emit_clicked();
+        }
+        glib::Propagation::Stop
+    });
+    win.add_controller(keys);
+    toggle
+}
+
 fn top_menus(
     on: &On,
     win: &gtk::ApplicationWindow,
@@ -1105,10 +1208,22 @@ fn top_menus(
             ("clear-canvas", "Очистить холст", "Ctrl+Shift+N"),
         ],
         "rp-menubutton",
-        |id, widget| history.register(id, widget),
+        |id, widget, _| history.register(id, widget),
     ));
-    bar.append(&menu(
-        on,
+    let collapse = ribbon_toggle(win, ribbon);
+    let toggle = collapse.downgrade();
+    let send = on.clone();
+    let view: On = Rc::new(move |id| {
+        if id == "toggle-ribbon" {
+            if let Some(b) = toggle.upgrade() {
+                b.emit_clicked();
+            }
+        } else {
+            send(id);
+        }
+    });
+    bar.append(&menu_with_items(
+        &view,
         "view",
         "Вид",
         None,
@@ -1116,6 +1231,7 @@ fn top_menus(
             ("zoom-in", "Увеличить", "Ctrl++"),
             ("zoom-out", "Уменьшить", "Ctrl+−"),
             ("zoom-100", "Масштаб 100 %", "Ctrl+0"),
+            ("zoom-exact", "Задать масштаб…", ""),
             ("zoom-fit", "По размеру окна", ""),
             SEP,
             ("grid", "Сетка", "Ctrl+G"),
@@ -1124,9 +1240,27 @@ fn top_menus(
             ("background", "Показывать фон", "Ctrl+Shift+H"),
             ("background-color", "Цвет фона…", "Ctrl+Shift+B"),
             SEP,
+            (
+                "toggle-ribbon",
+                ribbon_action(ribbon.get_visible()),
+                "Ctrl+F1",
+            ),
             ("view-fullscreen", "Во весь экран", "F11"),
         ],
         "rp-menubutton",
+        |id, item, title| {
+            if id == "toggle-ribbon" {
+                let item = item.downgrade();
+                let title = title.downgrade();
+                ribbon.connect_visible_notify(move |pane| {
+                    if let (Some(b), Some(text)) = (item.upgrade(), title.upgrade()) {
+                        let label = ribbon_action(pane.get_visible());
+                        text.set_label(label);
+                        b.update_property(&[gtk::accessible::Property::Label(label)]);
+                    }
+                });
+            }
+        },
     ));
     bar.append(&separator(Vertical));
     for (id, tip) in [
@@ -1139,27 +1273,6 @@ fn top_menus(
         bar.append(&b);
     }
     bar.append(&spacer());
-    let collapse = button(
-        &glyph("up", 17),
-        "collapse",
-        "Свернуть панель инструментов",
-        "rp-quick",
-    );
-    let r = ribbon.downgrade();
-    collapse.connect_clicked(move |b| {
-        if let Some(r) = r.upgrade() {
-            let show = !r.is_visible();
-            r.set_visible(show);
-            b.set_child(Some(&glyph(if show { "up" } else { "down" }, 17)));
-            let tip = if show {
-                "Свернуть панель инструментов"
-            } else {
-                "Показать панель инструментов"
-            };
-            b.set_tooltip_text(Some(tip));
-            b.update_property(&[gtk::accessible::Property::Label(tip)]);
-        }
-    });
     bar.append(&collapse);
     let theme = button(
         &glyph("theme", 18),
@@ -1854,12 +1967,17 @@ fn footer(on: &On) -> (gtk::Box, gtk::Label, gtk::Scale) {
     ));
     bottom.append(&separator(Vertical));
     let perc = gtk::Label::new(Some("100 %"));
-    perc.set_width_chars(6);
+    perc.set_width_chars(8);
     perc.set_xalign(1.);
-    let reset = button(&perc, "zoom-100", "Масштаб 100 % (Ctrl+0)", "rp-percent");
+    let exact = button(
+        &perc,
+        "zoom-exact",
+        "Задать масштаб… (100 %: Ctrl+0)",
+        "rp-percent",
+    );
     let send = on.clone();
-    reset.connect_clicked(move |_| send("zoom-100"));
-    bottom.append(&reset);
+    exact.connect_clicked(move |_| send("zoom-exact"));
+    bottom.append(&exact);
     bottom.append(&action_button(
         on,
         "zoom-out",
