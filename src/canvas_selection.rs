@@ -51,12 +51,7 @@ impl Editor {
             });
             return;
         }
-        let doc_area = full(&s.doc);
-        if !intersects(doc_area, source.area) || !intersects(doc_area, target) {
-            return;
-        }
         let key = s.transparent_selection.then_some(s.secondary);
-        s.doc.checkpoint();
         if edit::scale_selection(
             &mut s.doc,
             source.area,
@@ -134,49 +129,22 @@ impl Editor {
             f.area = dest;
             s.selection = Some(next);
         } else {
-            if !shows_pixels(&s.doc, dest, &bytes) {
+            let key = s.transparent_selection.then_some(s.secondary);
+            if !edit::commit_selection(
+                &mut s.doc,
+                old,
+                dest,
+                sel.path.as_deref(),
+                false,
+                key,
+                &bytes,
+            ) {
                 return;
             }
-            let key = s.transparent_selection.then_some(s.secondary);
-            s.doc.checkpoint();
-            edit::clear_selection_keyed(&mut s.doc, old, sel.path.as_deref(), key);
-            s.doc.paste(dest.x, dest.y, w, h, &bytes);
             s.selection = Some(next);
             s.changed();
         }
     }
-}
-
-pub(super) fn shows_pixels(doc: &Document, dest: Rect, rgba: &[u8]) -> bool {
-    if !intersects(full(doc), dest) {
-        return false;
-    }
-    let x1 = (0_i64 - i64::from(dest.x)).max(0) as usize;
-    let x2 = (i64::from(doc.width) - i64::from(dest.x))
-        .min(i64::from(dest.w))
-        .max(0) as usize;
-    let y1 = (0_i64 - i64::from(dest.y)).max(0) as usize;
-    let y2 = (i64::from(doc.height) - i64::from(dest.y))
-        .min(i64::from(dest.h))
-        .max(0) as usize;
-    let stride = dest.w as usize * 4;
-    (y1..y2).any(|y| {
-        rgba.get(y * stride + x1 * 4..y * stride + x2 * 4)
-            .is_some_and(|row| row.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0))
-    })
-}
-
-fn intersects(a: Rect, b: Rect) -> bool {
-    let (a_x, a_y, b_x, b_y) = (
-        i64::from(a.x),
-        i64::from(a.y),
-        i64::from(b.x),
-        i64::from(b.y),
-    );
-    a_x < b_x + i64::from(b.w)
-        && b_x < a_x + i64::from(a.w)
-        && a_y < b_y + i64::from(b.h)
-        && b_y < a_y + i64::from(a.h)
 }
 
 pub(super) fn paint_scaled_region(

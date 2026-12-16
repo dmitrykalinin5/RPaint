@@ -1,5 +1,6 @@
 mod canvas_input;
 mod canvas_selection;
+mod curve_tool;
 mod edit;
 mod engine;
 mod files;
@@ -87,6 +88,7 @@ struct State {
     selection: Option<Selection>,
     floating: Option<Floating>,
     polygon: Vec<Point>,
+    curve: Option<curve_tool::Curve>,
     drag: Option<Drag>,
     cursor: Option<Point>,
     cache: Option<cairo::ImageSurface>,
@@ -111,6 +113,7 @@ impl Default for State {
             selection: None,
             floating: None,
             polygon: Vec::new(),
+            curve: None,
             drag: None,
             cursor: None,
             cache: None,
@@ -133,6 +136,7 @@ impl State {
         self.selection = None;
         self.floating = None;
         self.polygon.clear();
+        self.curve = None;
         self.cache = None;
         self.dirty = false;
         self.layer_signature = None;
@@ -150,6 +154,7 @@ impl State {
     }
 }
 struct Editor {
+    zoom_anchor: std::cell::Cell<Option<canvas_input::ZoomAnchor>>,
     ui: OnceCell<ui::Ui>,
     state: RefCell<State>,
     file_dialog: RefCell<Option<workflow::FileDialog>>,
@@ -160,6 +165,7 @@ impl Editor {
     }
     fn start(app: &gtk::Application) -> Rc<Self> {
         let editor = Rc::new(Self {
+            zoom_anchor: Default::default(),
             ui: OnceCell::new(),
             state: RefCell::new(State::default()),
             file_dialog: RefCell::default(),
@@ -188,6 +194,11 @@ impl Editor {
         });
         self.wire_file_drop();
         u.canvas.set_focusable(true);
+        // The entire (potentially scrolled) canvas receives focus for drawing
+        // shortcuts. Focusing it must not change the document under the pointer.
+        if let Some(viewport) = u.scroller.child().and_downcast::<gtk::Viewport>() {
+            viewport.set_scroll_to_focus(false);
+        }
         let drag = gtk::GestureDrag::new();
         drag.set_button(0);
         drag.set_exclusive(true);
@@ -240,26 +251,7 @@ impl Editor {
             }
         });
         u.canvas.add_controller(motion);
-        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
-        scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let weak = Rc::downgrade(self);
-        scroll.connect_scroll(move |c, _, dy| {
-            if c.current_event_state()
-                .contains(gdk::ModifierType::CONTROL_MASK)
-            {
-                if let Some(ed) = weak.upgrade() {
-                    if dy < 0.0 {
-                        ed.zoom_anchored(true)
-                    } else if dy > 0.0 {
-                        ed.zoom_anchored(false)
-                    }
-                }
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
-            }
-        });
-        u.scroller.add_controller(scroll);
+        self.wire_zoom();
         let weak = Rc::downgrade(self);
         u.zoom.connect_value_changed(move |z| {
             if let Some(ed) = weak.upgrade() {
@@ -316,6 +308,11 @@ impl Editor {
                 (gdk::Key::F11, false, _) => "view-fullscreen",
                 (gdk::Key::Delete, false, _) => "delete",
                 (gdk::Key::Escape, false, _) => "deselect",
+                (gdk::Key::Return | gdk::Key::KP_Enter, false, _)
+                    if ed.state.borrow().curve.is_some() =>
+                {
+                    "commit-curve"
+                }
                 (gdk::Key::Return, false, _) if ed.state.borrow().floating.is_some() => {
                     "commit-paste"
                 }
@@ -338,6 +335,7 @@ impl Editor {
                 return glib::Propagation::Stop;
             }
             ed.commit_inline();
+            ed.commit_curve();
             if !ed.state.borrow().dirty && ed.state.borrow().floating.is_none() {
                 return glib::Propagation::Proceed;
             }
@@ -362,7 +360,7 @@ impl Editor {
                 f64::from(s.doc.height) * s.zoom,
                 format!(
                     "{}{name}",
-                    if s.dirty || s.floating.is_some() {
+                    if s.dirty || s.floating.is_some() || s.curve.is_some() {
                         "● "
                     } else {
                         ""
@@ -390,8 +388,8 @@ impl Editor {
         {
             let s = self.state.borrow();
             u.history(
-                s.floating.is_some() || s.doc.can_undo(),
-                s.floating.is_none() && s.doc.can_redo(),
+                s.floating.is_some() || s.curve.is_some() || s.doc.can_undo(),
+                s.floating.is_none() && s.curve.is_none() && s.doc.can_redo(),
             );
         }
         let changed = self.state.borrow().layer_signature.as_ref() != Some(&sig);
@@ -426,6 +424,7 @@ impl Editor {
                 let weak = Rc::downgrade(self);
                 label.connect_clicked(move |_| {
                     if let Some(ed) = weak.upgrade() {
+                        ed.commit_curve();
                         let mut s = ed.state.borrow_mut();
                         s.doc.active = i;
                         s.selection = None;
@@ -460,17 +459,25 @@ impl Editor {
             .as_ref()
             .map(|r| format!("       Выделение: {} × {}", r.area.w, r.area.h))
             .unwrap_or_default();
+        let hint = if s.curve.is_some() {
+            "    Кривая: маркеры · Enter: применить · Esc: отменить"
+        } else if s.tool == "curve" {
+            "    Протяните начальный отрезок кривой"
+        } else {
+            ""
+        };
         self.ui().status.set_text(&format!(
-            "{pos}       {} × {} пкс{sel}",
+            "{pos}       {} × {} пкс{sel}{hint}",
             s.doc.width, s.doc.height
         ));
     }
     fn change_doc(self: &Rc<Self>, f: impl FnOnce(&mut Document)) {
+        self.commit_curve();
         {
             let mut s = self.state.borrow_mut();
-            s.doc.checkpoint();
-            f(&mut s.doc);
-            s.changed();
+            if s.doc.edit_if_changed(f) {
+                s.changed();
+            }
         }
         self.refresh();
     }
@@ -514,6 +521,25 @@ impl Editor {
             }
             self.refresh();
             return;
+        }
+        if a == "commit-curve" {
+            self.commit_curve();
+            return;
+        }
+        let editing_curve = self.state.borrow().curve.is_some();
+        if editing_curve {
+            match a {
+                "deselect" | "delete" | "undo" => {
+                    self.cancel_curve();
+                    return;
+                }
+                "redo" => return,
+                "zoom-in" | "zoom-out" | "zoom-fit" | "zoom-100" | "grid" | "rulers" | "layers"
+                | "view-fullscreen" | "swap-colors" => {}
+                _ => {
+                    self.commit_curve();
+                }
+            }
         }
         let pending = self.state.borrow().floating.is_some();
         if pending {
@@ -711,6 +737,13 @@ impl Editor {
     }
     fn begin(self: &Rc<Self>, x: f64, y: f64, secondary: bool, mods: gdk::ModifierType) {
         self.commit_inline();
+        let settle = self.state.borrow().tool == "curve" && self.state.borrow().floating.is_some();
+        if settle {
+            self.finish_paste();
+        }
+        if self.curve_press(x, y, secondary, mods) {
+            return;
+        }
         let mut s = self.state.borrow_mut();
         let p = doc_point(&s, x, y);
         if !secondary
@@ -752,18 +785,20 @@ impl Editor {
         match tool.as_str() {
             "zoom-tool" if in_doc => {
                 drop(s);
-                self.zoom_step(!secondary);
+                self.zoom_at(!secondary, x, y);
                 return;
             }
             "fill" if in_doc => {
-                s.doc.checkpoint();
                 let tol = self.ui().tolerance.value() as u8;
-                if tol == 0 {
-                    s.doc.fill(p.0, p.1, color);
-                } else {
-                    s.doc.fill_tolerance(p.0, p.1, color, tol);
+                if s.doc.edit_if_changed(|doc| {
+                    if tol == 0 {
+                        doc.fill(p.0, p.1, color);
+                    } else {
+                        doc.fill_tolerance(p.0, p.1, color, tol);
+                    }
+                }) {
+                    s.changed();
                 }
-                s.changed();
             }
             "picker" if in_doc => {
                 let c = s.doc.pixel(p.0, p.1);
@@ -841,7 +876,7 @@ impl Editor {
                         brush,
                         color,
                     });
-                } else if let Some(kind) = shape(&tool).filter(|_| in_doc) {
+                } else if let Some(kind) = shape(&tool).filter(|_| in_doc && tool != "curve") {
                     s.drag = Some(Drag::Shape {
                         from: p,
                         to: p,
@@ -855,6 +890,9 @@ impl Editor {
         self.refresh();
     }
     fn drag_to(self: &Rc<Self>, x: f64, y: f64, mods: gdk::ModifierType) {
+        if self.curve_move(x, y, mods) {
+            return;
+        }
         let mut s = self.state.borrow_mut();
         let p = doc_point(&s, x, y);
         let Some(mut drag) = s.drag.take() else {
@@ -929,6 +967,9 @@ impl Editor {
         self.ui().canvas.queue_draw();
     }
     fn finish(self: &Rc<Self>, x: f64, y: f64, mods: gdk::ModifierType) {
+        if self.curve_release(x, y, mods) {
+            return;
+        }
         self.drag_to(x, y, mods);
         let mut s = self.state.borrow_mut();
         match s.drag.take() {
@@ -943,9 +984,10 @@ impl Editor {
                 let edge =
                     (s.outline || matches!(kind, Shape::Line | Shape::Curve)).then_some(front);
                 let fill = s.shape_fill.then_some(back);
-                if edge.is_some() || fill.is_some() {
-                    s.doc.checkpoint();
-                    s.doc.shape(kind, from, to, size, edge, fill);
+                if (edge.is_some() || fill.is_some())
+                    && s.doc
+                        .edit_if_changed(|doc| doc.shape(kind, from, to, size, edge, fill))
+                {
                     s.changed();
                 }
             }
@@ -979,7 +1021,6 @@ impl Editor {
                 dst.x += dx;
                 dst.y += dy;
                 let key = s.transparent_selection.then_some(s.secondary);
-                s.doc.checkpoint();
                 if edit::transfer_selection(
                     &mut s.doc,
                     source.area,
@@ -1071,6 +1112,7 @@ impl Editor {
             let _ = c.paint();
             let _ = c.restore();
         }
+        curve_tool::draw(c, &s, dark);
         if s.grid && z >= 4.0 {
             let (left, top, right, bottom) = c.clip_extents().unwrap_or((0., 0., dw * z, dh * z));
             c.set_source_rgba(0.1, 0.12, 0.15, 0.25);

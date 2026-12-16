@@ -1,5 +1,6 @@
 //! Destructive bitmap edits. Each public operation is scoped to the current
-//! layer unless it changes canvas geometry. The caller owns undo checkpoints.
+//! layer unless it changes canvas geometry. Selection transfer, scaling and
+//! commit own their undo step; other operations leave history to the caller.
 use crate::engine::{Color, Document, Rect};
 type Point = (i32, i32);
 
@@ -171,7 +172,7 @@ pub fn invert(doc: &mut Document, area: Option<Rect>) {
 
 /// A colour-keyed lift leaves the keyed background at its original position.
 /// The key is RGB only, independent of the current brush opacity.
-pub fn clear_selection_keyed(
+fn clear_selection_keyed(
     doc: &mut Document,
     rect: Rect,
     polygon: Option<&[Point]>,
@@ -303,7 +304,7 @@ pub fn scale_pixels(w: u32, h: u32, rgba: &[u8], new_w: u32, new_h: u32) -> Opti
 
 /// Resize or move the active-layer selection, staging all pixels before any
 /// destructive edit. A rejected/fully invisible drop leaves the source intact.
-/// The caller checkpoints once on commit, not for individual previews.
+/// The commit owns exactly one undo step; previews and rejected drops own none.
 pub fn scale_selection(
     doc: &mut Document,
     source: Rect,
@@ -335,6 +336,10 @@ pub fn scale_selection(
             }
         }
     }
+    // Avoid allocating a large resize buffer for an empty or fully keyed lift.
+    if rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
+        return false;
+    }
     if source != capture || dest != visible {
         let Some(out) = nearest_region(source, capture, &rgba, dest, visible) else {
             return false;
@@ -346,14 +351,51 @@ pub fn scale_selection(
         };
         rgba = out;
     }
-    if rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+    commit_selection(doc, capture, visible, polygon, copy, transparent_key, &rgba)
+}
+
+/// Commit an already transformed selection. The supplied pixels are local to
+/// dest and already masked/keyed. Inspect only the visible destination: if its
+/// sole opaque samples would land outside the canvas, never erase the source.
+/// A clear and overlapping paste are one edit even when they cancel each other.
+pub fn commit_selection(
+    doc: &mut Document,
+    source: Rect,
+    dest: Rect,
+    polygon: Option<&[Point]>,
+    copy: bool,
+    key: Option<Color>,
+    rgba: &[u8],
+) -> bool {
+    if !Document::valid_size(source.w, source.h)
+        || !Document::valid_size(dest.w, dest.h)
+        || rgba.len() != dest.w as usize * dest.h as usize * 4
+    {
         return false;
     }
-    if !copy {
-        clear_selection_keyed(doc, capture, polygon, transparent_key);
+    let (Some(capture), Some(visible)) = (clipped(doc, source), clipped(doc, dest)) else {
+        return false;
+    };
+    if polygon.is_some_and(|path| !valid_lasso(capture, path)) {
+        return false;
     }
-    doc.paste(visible.x, visible.y, visible.w, visible.h, &rgba);
-    true
+    let left = (i64::from(visible.x) - i64::from(dest.x)) as usize;
+    let top = (i64::from(visible.y) - i64::from(dest.y)) as usize;
+    let rows = rgba.as_chunks::<4>().0.chunks_exact(dest.w as usize);
+    let drawable = rows.skip(top).take(visible.h as usize).any(|row| {
+        row[left..left + visible.w as usize]
+            .iter()
+            .any(|pixel| pixel[3] != 0)
+    });
+    if !drawable {
+        return false;
+    }
+    doc.edit_if_changed(|doc| {
+        if !copy {
+            clear_selection_keyed(doc, capture, polygon, key);
+        }
+        doc.paste(dest.x, dest.y, dest.w, dest.h, rgba);
+    })
 }
 
 /// Mirror a lifted selection. Horizontal means left ↔ right, as in Paint.
@@ -772,13 +814,17 @@ mod tests {
     #[test]
     fn moving_overlap_clipping_and_transparency_never_smear() {
         let mut doc = numbered(5, 1);
-        doc.checkpoint();
         transfer_selection(&mut doc, rect(0, 0, 4, 1), (1, 0), None, false, None);
         assert_eq!(ids(&doc), [0, 1, 2, 3, 4]);
         assert!(doc.undo());
         assert_eq!(ids(&doc), [1, 2, 3, 4, 5]);
+        assert!(!doc.can_undo());
+        assert!(doc.can_redo());
         transfer_selection(&mut doc, rect(1, 0, 3, 1), (-1, 0), None, true, None);
         assert_eq!(ids(&doc), [3, 4, 3, 4, 5]);
+        assert!(!doc.can_redo());
+        assert!(doc.undo());
+        assert!(!doc.can_undo());
         let mut doc = numbered(6, 1);
         transfer_selection(
             &mut doc,
@@ -812,7 +858,6 @@ mod tests {
         doc.duplicate_layer();
         doc.layers[0].visible = false;
         let before = doc.layers.clone();
-        doc.checkpoint();
         assert!(scale_selection(
             &mut doc,
             rect(0, 0, 3, 1),
@@ -941,6 +986,10 @@ mod tests {
     fn rejected_scale_does_not_erase_anything() {
         let mut doc = numbered(3, 2);
         let before = doc.layers.clone();
+        doc.checkpoint();
+        doc.invert_colors();
+        let future = doc.layers.clone();
+        assert!(doc.undo());
         let source = rect(0, 0, 2, 1);
         let dest = rect(0, 1, 3, 1);
         for invalid in [
@@ -993,9 +1042,114 @@ mod tests {
         ));
         assert_eq!(doc.layers, before);
         assert!(!doc.can_undo());
+        assert!(doc.redo());
+        assert_eq!(doc.layers, future);
         assert!(scale_pixels(2, 1, &[0; 7], 2, 2).is_none());
         assert!(mirror_selection(1, 1, &[0; 5], true).is_none());
         assert!(quarter_turn_selection(u32::MAX, 2, &[], 1).is_none());
+    }
+
+    #[test]
+    fn transparent_clipped_and_identical_transforms_preserve_redo() {
+        let mut doc = Document::new(8, 2);
+        let opaque = rect(0, 0, 2, 2);
+        let empty = rect(2, 0, 2, 2);
+        doc.clear_rect(empty);
+        put(&mut doc, 2, 0, [120, 0, 23, 0]); // hidden RGB must survive
+        let before = doc.layers.clone();
+        doc.checkpoint();
+        doc.invert_colors();
+        let future = doc.layers.clone();
+        assert!(doc.undo());
+        for selection in [empty, opaque] {
+            let key = (selection == opaque).then_some(WHITE);
+            assert!(!transfer_selection(
+                &mut doc,
+                selection,
+                (5, 0),
+                None,
+                false,
+                key
+            ));
+            assert!(!scale_selection(
+                &mut doc,
+                selection,
+                rect(4, 0, 4, 2),
+                None,
+                false,
+                key
+            ));
+        }
+        // Copying the same white and resizing white over itself do not make a branch.
+        assert!(!transfer_selection(
+            &mut doc,
+            opaque,
+            (6, 0),
+            None,
+            true,
+            None
+        ));
+        assert!(!scale_selection(
+            &mut doc,
+            rect(4, 0, 2, 1),
+            rect(4, 0, 4, 2),
+            None,
+            false,
+            None
+        ));
+        let (_, _, bytes) = quarter_turn_selection(2, 2, &doc.copy_rect(opaque), 1).unwrap();
+        assert!(!commit_selection(
+            &mut doc, opaque, opaque, None, false, None, &bytes
+        ));
+        // Only the bottom right pixel is visible on the canvas, and it's transparent.
+        let cut = rect(-1, -1, 2, 2);
+        let mut pixels = bytes.clone();
+        pixels[15] = 0;
+        assert!(!commit_selection(
+            &mut doc, opaque, cut, None, false, None, &pixels
+        ));
+        assert!(!commit_selection(
+            &mut doc,
+            opaque,
+            opaque,
+            None,
+            false,
+            None,
+            &bytes[..15]
+        ));
+        assert_eq!(doc.layers, before);
+        assert!(!doc.can_undo());
+        assert!(doc.redo());
+        assert_eq!(doc.layers, future);
+    }
+
+    #[test]
+    fn rotated_and_mirrored_selections_are_atomic_even_with_layer_alpha() {
+        let mut doc = numbered(4, 3);
+        doc.duplicate_layer();
+        put(&mut doc, 1, 1, [9, 60, 70, 32]);
+        let before = doc.layers.clone();
+        let source = rect(1, 0, 2, 3);
+        let input = doc.copy_rect(source);
+        for (w, h, pixels) in [
+            quarter_turn_selection(2, 3, &input, 1).unwrap(),
+            rotate_pixels(2, 3, &input, 29.).unwrap(),
+            (2, 3, mirror_selection(2, 3, &input, true).unwrap()),
+        ] {
+            let target = rect(1, 0, w, h);
+            assert!(commit_selection(
+                &mut doc, source, target, None, false, None, &pixels
+            ));
+            assert!(!doc.can_redo());
+            assert_eq!(doc.layers[0], before[0]);
+            let after = doc.layers.clone();
+            assert!(doc.undo());
+            assert!(!doc.can_undo());
+            assert_eq!(doc.layers, before);
+            assert!(doc.redo());
+            assert_eq!(doc.layers, after);
+            assert!(doc.undo());
+        }
     }
 
     #[test]

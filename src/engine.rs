@@ -1,7 +1,7 @@
 //! Standalone straight-alpha sRGB raster editor. Storage order is RGBA,
 //! row-major, with layer zero at the bottom. Input positions are pixel
-//! centres; rectangles use half-open extents. A UI calls checkpoint() once
-//! per user action (not for every mouse motion).
+//! centres; rectangles use half-open extents. Use edit_if_changed() for atomic
+//! actions and a single checkpoint() for a multi-event brush stroke.
 use std::collections::VecDeque;
 use std::convert::TryInto;
 use std::sync::Arc;
@@ -143,31 +143,66 @@ impl Packed {
             Self::Literal(v) | Self::Rle(v) => v.capacity(),
         }
     }
+    // A block is its encoded data and decoded byte length. Literal blocks
+    // have matching lengths; repeated pixels store just the four RGBA bytes.
+    fn runs(mut src: &[u8]) -> impl Iterator<Item = (&[u8], usize)> {
+        std::iter::from_fn(move || {
+            if src.is_empty() {
+                return None;
+            }
+            let head = u32::from_le_bytes(src[..4].try_into().unwrap());
+            let bytes = (head & 0x7fff_ffff) as usize * 4;
+            let stored = if head >> 31 == 1 { 4 } else { bytes };
+            let (block, tail) = src[4..].split_at(stored);
+            src = tail;
+            Some((block, bytes))
+        })
+    }
+
     fn unpack(&self, len: usize) -> Vec<u8> {
-        match self {
-            Self::Literal(v) => v.clone(),
-            Self::Rle(v) => {
-                let mut src = v.as_slice();
-                let mut out = Vec::with_capacity(len);
-                while !src.is_empty() {
-                    let head = u32::from_le_bytes(src[..4].try_into().unwrap());
-                    let count = (head & 0x7fff_ffff) as usize;
-                    src = &src[4..];
-                    if head >> 31 == 1 {
-                        let color: Color = src[..4].try_into().unwrap();
-                        let start = out.len();
-                        out.resize(start + count * 4, 0);
-                        out[start..].as_chunks_mut::<4>().0.fill(color);
-                        src = &src[4..];
-                    } else {
-                        out.extend_from_slice(&src[..count * 4]);
-                        src = &src[count * 4..];
-                    }
-                }
-                debug_assert_eq!(out.len(), len);
-                out
+        let v = match self {
+            Self::Literal(v) => return v.clone(),
+            Self::Rle(v) => v,
+        };
+        let mut out = Vec::with_capacity(len);
+        for (block, bytes) in Self::runs(v) {
+            if bytes == block.len() {
+                out.extend_from_slice(block);
+            } else {
+                let start = out.len();
+                out.resize(start + bytes, 0);
+                out[start..]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .fill(block.try_into().unwrap());
             }
         }
+        debug_assert_eq!(out.len(), len);
+        out
+    }
+
+    // Compare the staged snapshot without allocating an unpacked layer.
+    fn matches(&self, mut pixels: &[u8]) -> bool {
+        let v = match self {
+            Self::Literal(v) => return pixels == v,
+            Self::Rle(v) => v,
+        };
+        for (block, bytes) in Self::runs(v) {
+            let Some((line, tail)) = pixels.split_at_checked(bytes) else {
+                return false;
+            };
+            let equal = if bytes == block.len() {
+                line == block
+            } else {
+                let color: Color = block.try_into().unwrap();
+                line.as_chunks::<4>().0.iter().all(|&pixel| pixel == color)
+            };
+            if !equal {
+                return false;
+            }
+            pixels = tail;
+        }
+        pixels.is_empty()
     }
 }
 
@@ -190,6 +225,25 @@ impl Frame {
             height: doc.height,
             active: doc.active,
         })
+    }
+
+    fn matches(&self, doc: &Document) -> bool {
+        if self.width != doc.width
+            || self.height != doc.height
+            || self.active != doc.active
+            || self.layers.len() != doc.layers.len()
+        {
+            return false;
+        }
+        // Most edits touch only the active layer. Check it before scanning
+        // every unchanged layer beneath it in a large project.
+        let matches_layer = |i: usize| {
+            let (name, visible, pixels) = &self.layers[i];
+            let layer = &doc.layers[i];
+            *name == layer.name && *visible == layer.visible && pixels.matches(&layer.pixels)
+        };
+        matches_layer(self.active)
+            && (0..self.layers.len()).all(|i| i == self.active || matches_layer(i))
     }
 }
 
@@ -343,9 +397,28 @@ impl Document {
     }
     pub fn checkpoint(&mut self) {
         self.tip = None;
+        self.push_checkpoint(Frame::new(self));
+    }
+
+    fn push_checkpoint(&mut self, before: Arc<Frame>) {
         self.redo.clear();
-        self.undo.push_back(Frame::new(self));
+        self.undo.push_back(before);
         self.trim(true);
+    }
+
+    /// One synchronous edit, without nested checkpoints or history commands.
+    /// Stage its inverse, but only invalidate redo and evict old history after
+    /// a real document change. A rejected or identical edit is not a new branch.
+    pub fn edit_if_changed(&mut self, edit: impl FnOnce(&mut Self)) -> bool {
+        let before = Frame::new(self);
+        let tip = self.tip.take();
+        edit(self);
+        if before.matches(self) {
+            self.tip = tip;
+            return false;
+        }
+        self.push_checkpoint(before);
+        true
     }
     fn trim(&mut self, keep_undo: bool) {
         let mut bytes: usize = self.undo.iter().chain(&self.redo).map(|s| s.bytes).sum();
@@ -1570,9 +1643,41 @@ mod tests {
                 }
                 let packed = Packed::new(&raw);
                 assert_eq!(packed.unpack(raw.len()), raw);
+                assert!(packed.matches(&raw));
+                assert!(!packed.matches(&raw[1..]));
+                let last = raw.len() - 1;
+                raw[last] ^= 1;
+                assert!(!packed.matches(&raw));
             }
         }
         assert!(Packed::new(&vec![0; 200_000]).bytes() < 100);
+    }
+    #[test]
+    fn no_op_preserves_both_history_stacks_and_later_edits_branch_once() {
+        let mut d = Document::new(32, 32);
+        assert!(d.edit_if_changed(Document::duplicate_layer));
+        assert!(d.edit_if_changed(|doc| doc.toggle_layer(0)));
+        assert!(d.undo());
+        // A symmetric rotation on a uniform canvas, and a rejected layer move.
+        assert!(!d.edit_if_changed(|doc| doc.rotate(1)));
+        assert!(!d.edit_if_changed(|doc| doc.move_layer(1)));
+        assert!(d.redo());
+        assert!(!d.layers[0].visible);
+        assert!(d.undo());
+        assert!(d.edit_if_changed(|doc| doc.layers[0].name.push('!')));
+        assert!(!d.can_redo());
+        assert!(d.undo());
+        assert!(d.layers[0].visible);
+        assert!(!d.layers[0].name.ends_with('!'));
+        assert!(d.undo());
+        assert_eq!(d.layers.len(), 1);
+        assert!(!d.can_undo());
+        // Identical pixels, different dimensions, still a real edit.
+        let mut d = Document::new(8, 4);
+        assert!(d.edit_if_changed(|doc| doc.rotate(1)));
+        assert_eq!((d.width, d.height), (4, 8));
+        assert!(d.undo());
+        assert_eq!((d.width, d.height), (8, 4));
     }
     #[test]
     fn undo_redo_restore_every_layer_and_geometry_atomically() {

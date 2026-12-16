@@ -45,6 +45,31 @@ async fn drop_file(drop: &gdk::Drop) -> Result<Option<PathBuf>, Box<dyn std::err
         list.extend_from_slice(&bytes);
     }
 }
+
+// The document point and its viewport position are measured together, before
+// the first step of a burst. Later steps only replace the requested scale.
+#[derive(Clone, Copy)]
+pub(super) struct ZoomAnchor {
+    document: (f64, f64),
+    viewport: (f64, f64),
+    target: f64,
+    revision: u64,
+    frames_left: u8,
+}
+
+impl ZoomAnchor {
+    fn canvas_point(&self) -> gtk::graphene::Point {
+        gtk::graphene::Point::new(
+            (PAD + self.document.0 * self.target) as f32,
+            (PAD + self.document.1 * self.target) as f32,
+        )
+    }
+
+    fn matches(&self, state: &State) -> bool {
+        self.target == state.zoom && self.revision == state.revision
+    }
+}
+
 impl Editor {
     pub(super) fn wire_file_drop(self: &Rc<Self>) {
         let target = gtk::DropTargetAsync::new(
@@ -85,50 +110,117 @@ impl Editor {
         self.ui().window.add_controller(target);
     }
 
-    pub(super) fn zoom_anchored(self: &Rc<Self>, bigger: bool) {
-        let (point, old_zoom) = {
-            let state = self.state.borrow();
-            (state.cursor, state.zoom)
-        };
-        let Some((x, y)) = point else {
-            self.zoom_step(bigger);
-            return;
-        };
+    pub(super) fn wire_zoom(self: &Rc<Self>) {
+        // GDK scroll events need not carry pointer coordinates. Track the
+        // pointer in fixed viewport space, not in document pixels: a pan may
+        // not emit another motion event before the next wheel step.
+        let pointer = Rc::new(std::cell::Cell::new(None));
+        let motion = gtk::EventControllerMotion::new();
+        motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let at = pointer.clone();
+        motion.connect_enter(move |_, x, y| at.set(Some((x, y))));
+        let at = pointer.clone();
+        motion.connect_motion(move |_, x, y| at.set(Some((x, y))));
+        let at = pointer.clone();
+        motion.connect_leave(move |_| at.set(None));
+        self.ui().scroller.add_controller(motion);
+
+        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        scroll.connect_scroll(move |c, _, dy| {
+            if !c
+                .current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK)
+            {
+                return glib::Propagation::Proceed;
+            }
+            if dy != 0.0
+                && let Some(ed) = weak.upgrade()
+            {
+                let u = ed.ui();
+                let at = pointer.get().and_then(|(x, y)| {
+                    u.scroller
+                        .compute_point(&u.canvas, &gtk::graphene::Point::new(x as f32, y as f32))
+                });
+                if let Some(p) = at {
+                    ed.zoom_at(dy < 0., f64::from(p.x()), f64::from(p.y()));
+                } else {
+                    ed.zoom_step(dy < 0.);
+                }
+            }
+            glib::Propagation::Stop
+        });
+        self.ui().scroller.add_controller(scroll);
+    }
+
+    pub(super) fn zoom_at(self: &Rc<Self>, bigger: bool, x: f64, y: f64) {
         let u = self.ui();
-        let loc = move |zoom: f64| {
-            gtk::graphene::Point::new(
-                (PAD + (f64::from(x) + 0.5) * zoom) as f32,
-                (PAD + (f64::from(y) + 0.5) * zoom) as f32,
-            )
+        let pending = self.zoom_anchor.get();
+        let (old_zoom, anchor) = {
+            let s = self.state.borrow();
+            let anchor = pending.filter(|a| a.matches(&s)).or_else(|| {
+                let here = gtk::graphene::Point::new(x as f32, y as f32);
+                if !u.canvas.contains(x, y) {
+                    return None;
+                }
+                let pos = u.canvas.compute_point(&u.scroller, &here)?;
+                Some(ZoomAnchor {
+                    document: ((x - PAD) / s.zoom, (y - PAD) / s.zoom),
+                    viewport: (f64::from(pos.x()), f64::from(pos.y())),
+                    target: s.zoom,
+                    revision: s.revision,
+                    frames_left: 0,
+                })
+            });
+            (s.zoom, anchor)
         };
-        let before = u.canvas.compute_point(&u.scroller, &loc(old_zoom));
         self.zoom_step(bigger);
-        let new_zoom = self.state.borrow().zoom;
-        if old_zoom == new_zoom {
+        let s = self.state.borrow();
+        if old_zoom == s.zoom {
             return;
         }
-        let Some(before) = before else {
-            return;
-        };
+        let Some(mut anchor) = anchor else { return };
+        anchor.target = s.zoom;
+        anchor.revision = s.revision;
+        anchor.frames_left = 3;
+        self.zoom_anchor.set(Some(anchor));
+        if pending.is_some() {
+            return; // the existing tick will apply the newest target
+        }
         let weak = Rc::downgrade(self);
-        // Wait for the scroll viewport to measure the new canvas extent.
-        glib::timeout_add_local_once(Duration::from_millis(35), move || {
+        u.canvas.add_tick_callback(move |canvas, _| {
             let Some(ed) = weak.upgrade() else {
-                return;
+                return glib::ControlFlow::Break;
             };
-            if ed.state.borrow().zoom != new_zoom {
-                return;
+            let Some(mut a) = ed
+                .zoom_anchor
+                .take()
+                .filter(|a| a.matches(&ed.state.borrow()))
+            else {
+                return glib::ControlFlow::Break;
+            };
+            // Ticks precede layout. Don't apply against the old adjustment
+            // ranges; stop after a bounded number of frames even when unmapped.
+            if canvas.width() != canvas.content_width()
+                || canvas.height() != canvas.content_height()
+            {
+                if a.frames_left == 0 {
+                    return glib::ControlFlow::Break;
+                }
+                a.frames_left -= 1;
+                ed.zoom_anchor.set(Some(a));
+                return glib::ControlFlow::Continue;
             }
-            let u = ed.ui();
-            let Some(after) = u.canvas.compute_point(&u.scroller, &loc(new_zoom)) else {
-                return;
-            };
-            let dx = f64::from(after.x() - before.x());
-            let dy = f64::from(after.y() - before.y());
-            let h = u.scroller.hadjustment();
-            let v = u.scroller.vadjustment();
-            h.set_value(h.value() + dx);
-            v.set_value(v.value() + dy);
+            let scroller = &ed.ui().scroller;
+            if let Some(p) = canvas.compute_point(scroller, &a.canvas_point()) {
+                let h = scroller.hadjustment();
+                let v = scroller.vadjustment();
+                // GtkAdjustment clamps to [lower, upper - page_size].
+                h.set_value((h.value() + f64::from(p.x()) - a.viewport.0).round_ties_even());
+                v.set_value((v.value() + f64::from(p.y()) - a.viewport.1).round_ties_even());
+            }
+            glib::ControlFlow::Break
         });
     }
 }

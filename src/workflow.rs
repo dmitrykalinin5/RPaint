@@ -147,6 +147,7 @@ impl Editor {
             return;
         }
         self.commit_inline();
+        self.commit_curve();
         self.finish_paste();
         if !self.state.borrow().dirty {
             then(self);
@@ -503,13 +504,16 @@ impl Editor {
             .doc
             .height
             .max((i64::from(dst.y) + i64::from(dst.h)).max(1) as u32);
-        s.doc.checkpoint();
-        if (w != s.doc.width || h != s.doc.height) && fits(&s.doc, w, h) {
-            s.doc.resize_canvas(w, h);
-        }
-        s.doc.paste(dst.x, dst.y, dst.w, dst.h, &f.pixels);
+        let changed = s.doc.edit_if_changed(|doc| {
+            if (w != doc.width || h != doc.height) && fits(doc, w, h) {
+                doc.resize_canvas(w, h);
+            }
+            doc.paste(dst.x, dst.y, dst.w, dst.h, &f.pixels);
+        });
         s.selection = None;
-        s.changed();
+        if changed {
+            s.changed();
+        }
     }
     pub(super) fn rename_layer(self: &Rc<Self>, i: usize) {
         let Some(old) = self
@@ -793,13 +797,18 @@ impl Editor {
                     let dx = sel.area.x + (sel.area.w as i32 - w as i32) / 2;
                     let dy = sel.area.y + (sel.area.h as i32 - h as i32) / 2;
                     let area = Rect { x: dx, y: dy, w, h };
-                    if !canvas_selection::shows_pixels(&s.doc, area, &pix) {
+                    let key = s.transparent_selection.then_some(s.secondary);
+                    if !edit::commit_selection(
+                        &mut s.doc,
+                        sel.area,
+                        area,
+                        sel.path.as_deref(),
+                        false,
+                        key,
+                        &pix,
+                    ) {
                         return;
                     }
-                    let key = s.transparent_selection.then_some(s.secondary);
-                    s.doc.checkpoint();
-                    edit::clear_selection_keyed(&mut s.doc, sel.area, sel.path.as_deref(), key);
-                    s.doc.paste(dx, dy, w, h, &pix);
                     s.selection = sel.path.is_none().then_some(Selection { area, path: None });
                     s.changed();
                     drop(s);
@@ -826,6 +835,12 @@ impl Editor {
                     "Размер результата превышает предел",
                     "Уменьшите угол или размер изображения.",
                 );
+                return;
+            }
+            if (s.doc.width, s.doc.height, s.doc.active)
+                == (preview.width, preview.height, preview.active)
+                && s.doc.layers == preview.layers
+            {
                 return;
             }
             s.doc.checkpoint();
