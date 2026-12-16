@@ -718,8 +718,26 @@ impl Document {
         self.width = rect.w;
         self.height = rect.h;
     }
-    pub fn resize_canvas(&mut self, w: u32, h: u32) {
+    /// Canvas resize is anchored at the top left; it never rescales pixels.
+    /// Only the newly added part of the bottom layer gets the requested matte.
+    pub fn resize_canvas(&mut self, w: u32, h: u32, matte: Color) {
+        if !self.can_resize(w, h) || (w, h) == (self.width, self.height) {
+            return;
+        }
+        let (old_w, old_h) = (self.width as usize, self.height as usize);
         self.crop(Rect { x: 0, y: 0, w, h });
+        let (w, h) = (w as usize, h as usize);
+        if matte == CLEAR || (w <= old_w && h <= old_h) {
+            return;
+        }
+        let pixels = self.layers[0].pixels.as_chunks_mut::<4>().0;
+        let old_rows = old_h.min(h) * w;
+        pixels[old_rows..].fill(matte);
+        if w > old_w {
+            for row in pixels[..old_rows].chunks_exact_mut(w) {
+                row[old_w..].fill(matte);
+            }
+        }
     }
 }
 
@@ -1511,7 +1529,7 @@ mod tests {
         d.paste(0, 0, u32::MAX, u32::MAX, &[]);
         d.paste(0, 0, 1, 1, &[1, 2, 3]);
         d.crop(rect(0, 0, 0, 1));
-        d.resize_canvas(u32::MAX, 0);
+        d.resize_canvas(u32::MAX, 0, WHITE);
         d.resize_image(1, u32::MAX);
         d.toggle_layer(usize::MAX);
         d.remove_layer();
@@ -1767,7 +1785,7 @@ mod tests {
         assert!(!d.redo());
         assert!(d.undo());
         d.checkpoint();
-        d.resize_canvas(7, 6);
+        d.resize_canvas(7, 6, WHITE);
         assert!(!d.can_redo());
         assert!(d.undo());
         assert_eq!(d.layers, initial);
@@ -1811,7 +1829,7 @@ mod tests {
         assert_eq!(ids(&d), [1, 2, 0, 4, 5, 6]);
         d.crop(rect(1, 0, 2, 3));
         assert_eq!(ids(&d), [2, 0, 5, 6, 0, 0]);
-        d.resize_canvas(3, 2);
+        d.resize_canvas(3, 2, CLEAR);
         assert_eq!(ids(&d), [2, 0, 0, 5, 6, 0]);
         d.crop(rect(i32::MIN, i32::MIN, 3, 2));
         assert_eq!(d.flatten(), vec![0; 24]);

@@ -1,11 +1,13 @@
 mod canvas_cache;
 mod canvas_input;
 mod canvas_render;
+mod canvas_resize;
 mod canvas_selection;
 mod curve_tool;
 mod edit;
 mod engine;
 mod files;
+mod paint_import;
 mod polygon_tool;
 mod recovery;
 mod selection_geometry;
@@ -67,9 +69,10 @@ enum Drag {
         preview: Option<cairo::ImageSurface>,
     },
     Canvas {
-        horizontal: bool,
-        vertical: bool,
-        end: Point,
+        handle: canvas_resize::Handle,
+        start: (f64, f64),
+        end: (u32, u32),
+        matte: workflow::CanvasMatte,
     },
 }
 
@@ -242,10 +245,22 @@ impl Editor {
                 ed.finish(x + dx, y + dy, gesture.current_event_state());
             }
         });
+        let weak = Rc::downgrade(self);
+        drag.connect_cancel(move |_, _| {
+            if let Some(ed) = weak.upgrade() {
+                ed.cancel_canvas_resize();
+            }
+        });
         u.canvas.add_controller(drag);
+        let weak = Rc::downgrade(self);
+        u.canvas_resize_preview.set_draw_func(move |_, c, _, _| {
+            if let Some(ed) = weak.upgrade() {
+                ed.draw_canvas_resize_preview(c);
+            }
+        });
         let motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
-        motion.connect_motion(move |motion, x, y| {
+        let moved = move |motion: &gtk::EventControllerMotion, x, y| {
             if let Some(ed) = weak.upgrade() {
                 let pos = {
                     let s = ed.state.borrow();
@@ -255,28 +270,30 @@ impl Editor {
                 s.cursor = Some(pos);
                 let polygon = s.polygon_draft.is_some();
                 let preview = polygon || s.rulers;
-                let size = ed.ui().size.value() as u32;
-                let cursor = shape_tool::cursor(&s, x, y, size)
-                    .or_else(|| polygon_tool::cursor(&s, x, y, size));
                 drop(s);
                 if polygon {
                     ed.polygon_move(x, y, motion.current_event_state());
                 }
-                if let Some(cursor) = cursor {
-                    ed.ui().canvas.set_cursor_from_name(Some(cursor));
-                }
+                ed.update_canvas_cursor(x, y);
                 ed.status();
                 if preview {
                     ed.ui().canvas.queue_draw();
                 }
             }
-        });
+        };
+        motion.connect_enter(moved.clone());
+        motion.connect_motion(moved);
         let weak = Rc::downgrade(self);
         motion.connect_leave(move |_| {
             if let Some(ed) = weak.upgrade() {
                 let had_polygon = {
                     let mut s = ed.state.borrow_mut();
                     s.cursor = None;
+                    if !matches!(s.drag, Some(Drag::Canvas { .. })) {
+                        ed.ui()
+                            .canvas
+                            .set_cursor_from_name(Some(default_canvas_cursor(&s.tool)));
+                    }
                     s.polygon_draft.is_some()
                 };
                 if had_polygon {
@@ -316,6 +333,9 @@ impl Editor {
             let Some(ed) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
+            if k == gdk::Key::Escape && ed.cancel_canvas_resize() {
+                return glib::Propagation::Stop;
+            }
             if ed.ui().canvas.has_css_class("rp-text-editing") {
                 return glib::Propagation::Proceed;
             }
@@ -551,10 +571,13 @@ impl Editor {
         } else {
             String::new()
         };
-        self.ui().status.set_text(&format!(
-            "{pos}       {} × {} пкс{sel}{hint}",
-            s.doc.width, s.doc.height
-        ));
+        let (w, h) = match s.drag {
+            Some(Drag::Canvas { end, .. }) if s.doc.can_resize(end.0, end.1) => end,
+            _ => (s.doc.width, s.doc.height),
+        };
+        self.ui()
+            .status
+            .set_text(&format!("{pos}       {w} × {h} пкс{sel}{hint}",));
     }
     fn commit_drawing_draft(self: &Rc<Self>) {
         self.commit_curve();
@@ -852,8 +875,65 @@ impl Editor {
         }
         self.refresh();
     }
+    fn update_canvas_cursor(&self, x: f64, y: f64) {
+        let s = self.state.borrow();
+        let canvas = &self.ui().canvas;
+        let size = self.ui().size.value() as u32;
+        let cursor = match s.drag {
+            Some(Drag::Canvas { handle, .. }) => handle.cursor(),
+            _ => shape_tool::cursor(&s, x, y, size)
+                .or_else(|| polygon_tool::cursor(&s, x, y, size))
+                .or_else(|| available_canvas_handle(&s, x, y).map(|h| h.cursor()))
+                .unwrap_or_else(|| default_canvas_cursor(&s.tool)),
+        };
+        if canvas.cursor().and_then(|c| c.name()).as_deref() != Some(cursor) {
+            canvas.set_cursor_from_name(Some(cursor));
+        }
+    }
+
+    fn quit_canvas_resize_preview(&self) {
+        let ui = self.ui();
+        ui.canvas_resize_preview.set_visible(false);
+        ui.canvas.queue_draw();
+        ui.scroller.set_cursor(None);
+        let tool = &self.state.borrow().tool;
+        ui.canvas
+            .set_cursor_from_name(Some(default_canvas_cursor(tool)));
+    }
+
+    fn cancel_canvas_resize(&self) -> bool {
+        let mut s = self.state.borrow_mut();
+        if !matches!(s.drag, Some(Drag::Canvas { .. })) {
+            return false;
+        }
+        s.drag = None;
+        drop(s);
+        self.quit_canvas_resize_preview();
+        self.status();
+        true
+    }
+
     fn begin(self: &Rc<Self>, x: f64, y: f64, secondary: bool, mods: gdk::ModifierType) {
         self.commit_inline();
+        if !secondary {
+            let mut s = self.state.borrow_mut();
+            if let Some(handle) = available_canvas_handle(&s, x, y) {
+                s.drag = Some(Drag::Canvas {
+                    handle,
+                    start: ((x - PAD) / s.zoom, (y - PAD) / s.zoom),
+                    end: (s.doc.width, s.doc.height),
+                    matte: workflow::canvas_matte(&s.doc),
+                });
+                drop(s);
+                self.ui().canvas.set_cursor_from_name(Some(handle.cursor()));
+                self.ui()
+                    .scroller
+                    .set_cursor_from_name(Some(handle.cursor()));
+                self.ui().canvas_resize_preview.set_visible(true);
+                self.ui().canvas.queue_draw();
+                return;
+            }
+        }
         let settle = {
             let s = self.state.borrow();
             s.floating.is_some() && (shape(&s.tool).is_some() || s.tool == "polygon")
@@ -893,17 +973,6 @@ impl Editor {
         let tool = s.tool.clone();
         let size = self.ui().size.value() as u32;
         let (color, _) = s.active_colors(secondary, self.ui().opacity.value() / 100.);
-        if let Some((horizontal, vertical)) = resize_handle(&s, x, y).filter(|_| !secondary) {
-            let end = (s.doc.width as i32, s.doc.height as i32);
-            s.drag = Some(Drag::Canvas {
-                horizontal,
-                vertical,
-                end,
-            });
-            drop(s);
-            self.refresh();
-            return;
-        }
         let in_doc = inside(&s.doc, p);
         match tool.as_str() {
             "zoom-tool" if in_doc => {
@@ -1054,17 +1123,26 @@ impl Editor {
                     *target = rect;
                 }
             }
-            Drag::Canvas { end, .. } => {
-                *end = (
-                    p.0.clamp(1, engine::MAX_SIDE as i32),
-                    p.1.clamp(1, engine::MAX_SIDE as i32),
-                )
+            Drag::Canvas {
+                handle, start, end, ..
+            } => {
+                *end = handle.target(
+                    (s.doc.width, s.doc.height),
+                    *start,
+                    ((x - PAD) / s.zoom, (y - PAD) / s.zoom),
+                );
             }
             _ => {}
         }
+        let resizing = matches!(drag, Drag::Canvas { .. });
         s.drag = Some(drag);
         drop(s);
-        self.ui().canvas.queue_draw();
+        if resizing {
+            self.ui().canvas_resize_preview.queue_draw();
+            self.status();
+        } else {
+            self.ui().canvas.queue_draw();
+        }
     }
     fn finish(self: &Rc<Self>, x: f64, y: f64, mods: gdk::ModifierType) {
         if self.curve_release(x, y, mods)
@@ -1075,6 +1153,8 @@ impl Editor {
         }
         self.drag_to(x, y, mods);
         let mut s = self.state.borrow_mut();
+        let resizing = matches!(s.drag, Some(Drag::Canvas { .. }));
+        let original = (s.doc.width, s.doc.height);
         match s.drag.take() {
             Some(Drag::Select { start, end, free }) => {
                 s.selection = if let Some(v) = free.filter(|p| p.len() >= 3) {
@@ -1136,29 +1216,23 @@ impl Editor {
                 self.install_scaled_region(&mut s, source, target, floating);
             }
             Some(Drag::Canvas {
-                horizontal,
-                vertical,
-                end,
-            }) => {
-                let w = if horizontal {
-                    end.0 as u32
-                } else {
-                    s.doc.width
-                };
-                let h = if vertical { end.1 as u32 } else { s.doc.height };
-                let valid = Document::valid_size(w, h)
-                    && (u64::from(w) * u64::from(h) * s.doc.layers.len() as u64)
-                        <= 64 * 1024 * 1024;
-                if valid && (w != s.doc.width || h != s.doc.height) {
-                    s.doc.checkpoint();
-                    s.doc.resize_canvas(w, h);
-                    s.selection = None;
-                    s.changed();
-                }
+                end: (w, h), matte, ..
+            }) if s.doc.can_resize(w, h) && (w, h) != (s.doc.width, s.doc.height) => {
+                s.doc.checkpoint();
+                s.doc.resize_canvas(w, h, matte.color);
+                s.selection = None;
+                s.changed();
             }
             _ => {}
         }
+        let size_unchanged = original == (s.doc.width, s.doc.height);
         drop(s);
+        if resizing {
+            self.quit_canvas_resize_preview();
+            if size_unchanged {
+                self.update_canvas_cursor(x, y);
+            }
+        }
         self.refresh();
     }
     fn paint(&self, c: &cairo::Context, w: i32, h: i32) {
@@ -1313,35 +1387,18 @@ impl Editor {
             selection_geometry::handles(c, f.area, z);
         }
         let _ = c.restore();
-        c.set_source_rgba(0.34, 0.37, 0.44, 0.4);
-        c.set_line_width(1.);
-        c.rectangle(-0.5, -0.5, dw * z + 1., dh * z + 1.);
-        let _ = c.stroke();
-        for (x, y) in handles(dw * z, dh * z) {
-            c.rectangle(x - 3., y - 3., 6., 6.);
-            color(c, WHITE);
-            let _ = c.fill_preserve();
-            color(c, [110, 114, 128, 255]);
+        if !matches!(s.drag, Some(Drag::Canvas { .. })) {
+            c.set_source_rgba(0.34, 0.37, 0.44, 0.4);
+            c.set_line_width(1.);
+            c.rectangle(-0.5, -0.5, dw * z + 1., dh * z + 1.);
             let _ = c.stroke();
-        }
-        if let Some(Drag::Canvas {
-            horizontal,
-            vertical,
-            end,
-        }) = s.drag
-        {
-            let w = if horizontal { f64::from(end.0) } else { dw };
-            let h = if vertical { f64::from(end.1) } else { dh };
-            dash_rect(
-                c,
-                Rect {
-                    x: 0,
-                    y: 0,
-                    w: w as u32,
-                    h: h as u32,
-                },
-                z,
-            );
+            for (_, x, y) in canvas_resize::handles(dw * z, dh * z) {
+                c.rectangle(x - 3., y - 3., 6., 6.);
+                color(c, WHITE);
+                let _ = c.fill_preserve();
+                color(c, [110, 114, 128, 255]);
+                let _ = c.stroke();
+            }
         }
         shape_tool::draw_handles(c, &s);
         polygon_tool::draw_handles(c, &s);
@@ -1444,19 +1501,36 @@ fn constrain(a: Point, b: Point, line: bool) -> Point {
         a.1 + if dy < 0 { -n } else { n },
     )
 }
-fn handles(w: f64, h: f64) -> [(f64, f64); 3] {
-    [(w, h / 2.), (w / 2., h), (w, h)]
+fn default_canvas_cursor(tool: &str) -> &'static str {
+    match tool {
+        "text" => "text",
+        "zoom-tool" => "zoom-in",
+        "picker" => "cell",
+        _ => "crosshair",
+    }
 }
-fn resize_handle(s: &State, x: f64, y: f64) -> Option<(bool, bool)> {
-    let (x, y) = (x - PAD, y - PAD);
-    let points = handles(
+
+fn available_canvas_handle(s: &State, x: f64, y: f64) -> Option<canvas_resize::Handle> {
+    if s.drag.is_some()
+        || s.has_drawing_draft()
+        || s.floating.is_some()
+        || (matches!(s.tool.as_str(), "select" | "select-free")
+            && s.selection.as_ref().is_some_and(|selection| {
+                selection_geometry::hit(selection.area, s.zoom, x - PAD, y - PAD).is_some()
+            }))
+    {
+        return None;
+    }
+    resize_handle(s, x, y)
+}
+
+fn resize_handle(s: &State, x: f64, y: f64) -> Option<canvas_resize::Handle> {
+    canvas_resize::hit(
         f64::from(s.doc.width) * s.zoom,
         f64::from(s.doc.height) * s.zoom,
-    );
-    points
-        .iter()
-        .position(|&(a, b)| (x - a).abs() < 4.5 && (y - b).abs() < 4.5)
-        .map(|p| (p != 1, p != 0))
+        x - PAD,
+        y - PAD,
+    )
 }
 fn parse_color(hex: &str) -> Option<Color> {
     let s = hex.strip_prefix('#')?;

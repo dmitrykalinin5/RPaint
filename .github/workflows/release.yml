@@ -1,0 +1,127 @@
+name: RPaint Linux release
+
+"on":
+  push:
+    # First public binary release. Subsequent tags are prepared explicitly.
+    tags: ["v0.1.9"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing vX.Y.Z tag
+        required: true
+        type: string
+      publish:
+        description: Publish verified packages in GitHub Releases
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rpaint-release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  packages:
+    if: github.repository == 'dmitrykalinin5/RPaint'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Validate release tag
+        id: version
+        env:
+          REQUESTED_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REQUESTED_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo 'Expected an existing vX.Y.Z tag.' >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: refs/tags/${{ steps.version.outputs.tag }}
+          persist-credentials: false
+      - name: Install build and screen-test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-4-dev libfuse2t64 \
+            desktop-file-utils librsvg2-bin squashfs-tools flatpak \
+            xvfb xauth xdotool dbus-x11
+          rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive -y flathub org.gnome.Platform//50
+      - name: Verify the tagged source and build
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RUSTUP_TOOLCHAIN: "1.100.1"
+        run: |
+          set -euo pipefail
+          expected=$(python3 -c 'import tomllib; print("v" + tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          test "$expected" = "$RELEASE_TAG"
+          cargo fetch --locked
+          cargo fmt --check
+          cargo clippy --offline --locked --all-targets -- -D warnings
+          cargo test --offline --locked --release
+          cargo build --offline --locked --release
+      - name: Package and run isolated AppImage smoke test
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1"
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          python3 -B packaging/test_updates.py
+          python3 packaging/package.py --download-tools --appimage-updates --output release-out
+          image="release-out/RPaint-${RELEASE_TAG#v}-x86_64.AppImage"
+          test -s "$image.zsync"
+          sh packaging/smoke-x11.sh "$image"
+          (cd release-out && sha256sum --strict -c "SHA256SUMS-${RELEASE_TAG#v}-x86_64")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rpaint-linux-x86_64
+          path: release-out/*
+          if-no-files-found: error
+
+  publish:
+    if: github.repository == 'dmitrykalinin5/RPaint' && (github.event_name == 'push' || inputs.publish)
+    needs: packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: rpaint-linux-x86_64
+          path: release-out
+      - name: Publish only the validated assets and existing tag
+        working-directory: release-out
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.packages.outputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          expected="RPaint-${RELEASE_TAG#v}-x86_64"
+          sums="SHA256SUMS-${RELEASE_TAG#v}-x86_64"
+          sha256sum --strict -c "$sums"
+          test "$(wc -l < "$sums")" = 3
+          for asset in "$expected.AppImage" "$expected.AppImage.zsync" "$expected.flatpak"; do
+            test -s "$asset"
+            grep -Fqx "$(sha256sum "$asset")" "$sums"
+          done
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'A release for this tag already exists; refusing to replace assets.' >&2
+            exit 1
+          fi
+          gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName' | python3 -c 'import re,sys; v=lambda s: tuple(map(int,s.lstrip("v").split("."))); current=v(sys.argv[1]); prior=[v(t) for t in sys.stdin.read().splitlines() if re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+",t)]; sys.exit("Refusing to publish an older or identical stable version." if any(t >= current for t in prior) else 0)' "$RELEASE_TAG"
+          gh release create "$RELEASE_TAG" \
+            "$expected.AppImage" "$expected.AppImage.zsync" "$expected.flatpak" "$sums" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "RPaint ${RELEASE_TAG#v}" --latest \
+            --generate-notes

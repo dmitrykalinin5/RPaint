@@ -41,9 +41,56 @@ pub(super) fn blank(w: u32, h: u32) -> Document {
     }
     doc
 }
-fn has_background(d: &Document) -> bool {
-    d.layers.len() > 1 && d.layers.first().is_some_and(|l| l.name == BACKGROUND)
+fn is_background_layer(name: &str) -> bool {
+    matches!(name, BACKGROUND | crate::paint_import::PAINT_BACKGROUND)
 }
+fn has_background(d: &Document) -> bool {
+    d.layers.len() > 1
+        && d.layers
+            .first()
+            .is_some_and(|l| is_background_layer(&l.name))
+}
+#[derive(Clone, Copy)]
+pub(super) struct CanvasMatte {
+    pub color: Color,
+    pub visible: bool,
+}
+/// Keep a real backdrop (even when hidden), leave a transparent import
+/// transparent, and give an opaque single-plane image the usual white paper.
+pub(super) fn canvas_matte(d: &Document) -> CanvasMatte {
+    let bottom = &d.layers[0];
+    let pixels = bottom.pixels.as_chunks::<4>().0;
+    if has_background(d) {
+        CanvasMatte {
+            color: if bottom.name == crate::paint_import::PAINT_BACKGROUND || pixels[0][3] == 255 {
+                pixels[0]
+            } else {
+                WHITE
+            },
+            visible: bottom.visible,
+        }
+    } else if bottom.visible && pixels.iter().all(|p| p[3] == 255) {
+        CanvasMatte {
+            color: WHITE,
+            visible: true,
+        }
+    } else {
+        CanvasMatte {
+            color: [0; 4],
+            visible: false,
+        }
+    }
+}
+
+fn resize_paper(d: &mut Document, w: u32, h: u32) {
+    let color = if w > d.width || h > d.height {
+        canvas_matte(d).color
+    } else {
+        [0; 4]
+    };
+    d.resize_canvas(w, h, color);
+}
+
 fn uniform_background(d: &Document) -> bool {
     let bg = &d.layers[0].pixels;
     bg.get(0..4)
@@ -235,6 +282,11 @@ impl Editor {
             chooser.add_filter(&f);
         }
         if !save {
+            let paint = gtk::FileFilter::new();
+            paint.set_name(Some("Проект Microsoft Paint · импорт"));
+            paint.add_pattern("*.[pP][aA][iI][nN][tT]");
+            all.add_pattern("*.[pP][aA][iI][nN][tT]");
+            chooser.add_filter(&paint);
             let any = gtk::FileFilter::new();
             any.set_name(Some("Все файлы"));
             any.add_pattern("*");
@@ -274,9 +326,10 @@ impl Editor {
             let s = self.state.borrow();
             (s.file.clone(), needs_project(&s.doc))
         };
-        let safe_current = current
-            .as_ref()
-            .filter(|path| !files::requires_copy(path) && files::export_profile(path).is_some());
+        let paint_project = current.as_deref().is_some_and(files::is_paint_source);
+        let safe_current = current.as_ref().filter(|path| {
+            !paint_project && !files::requires_copy(path) && files::export_profile(path).is_some()
+        });
         if intent == SaveIntent::Current
             && let Some(path) = safe_current.filter(|p| {
                 !layered || files::export_profile(p) == Some(files::ExportProfile::Project)
@@ -287,7 +340,7 @@ impl Editor {
         }
         let preferred = if intent == SaveIntent::Export {
             "png"
-        } else if intent == SaveIntent::Project || layered {
+        } else if intent == SaveIntent::Project || layered || paint_project {
             "rpaint"
         } else {
             safe_current
@@ -317,7 +370,16 @@ impl Editor {
             }),
             Some("Отмена"),
         );
-        Self::filters(&d, true, preferred, intent == SaveIntent::Export);
+        if paint_project && intent != SaveIntent::Export {
+            let f = gtk::FileFilter::new();
+            f.set_name(Some("Копия проекта RPaint со слоями"));
+            f.add_pattern("*.rpaint");
+            f.add_pattern("*.RPAINT");
+            d.add_filter(&f);
+            d.set_filter(&f);
+        } else {
+            Self::filters(&d, true, preferred, intent == SaveIntent::Export);
+        }
         let default = preferred.to_ascii_lowercase();
         let suffix = if intent == SaveIntent::Export {
             " — экспорт"
@@ -360,6 +422,21 @@ impl Editor {
         overwrite: bool,
         via_chooser: bool,
     ) {
+        if intent != SaveIntent::Export
+            && self
+                .state
+                .borrow()
+                .file
+                .as_deref()
+                .is_some_and(files::is_paint_source)
+            && files::export_profile(&out) != Some(files::ExportProfile::Project)
+        {
+            self.error(
+                "Исходный .paint не изменён",
+                "Сохраните редактируемую копию с расширением .rpaint. Для плоского изображения используйте «Экспортировать…».",
+            );
+            return;
+        }
         let Some(profile) = files::export_profile(&out) else {
             self.error(
                 "Формат не поддерживается",
@@ -588,7 +665,7 @@ impl Editor {
             .max((i64::from(dst.y) + i64::from(dst.h)).max(1) as u32);
         let changed = s.doc.edit_if_changed(|doc| {
             if (w != doc.width || h != doc.height) && fits(doc, w, h) {
-                doc.resize_canvas(w, h);
+                resize_paper(doc, w, h);
             }
             doc.paste(dst.x, dst.y, dst.w, dst.h, &f.pixels);
         });
@@ -608,7 +685,7 @@ impl Editor {
         else {
             return;
         };
-        if i == 0 && old == BACKGROUND {
+        if i == 0 && is_background_layer(&old) {
             return;
         }
         let dlg = self.dialog("Переименовать слой", "ОК");
@@ -624,7 +701,7 @@ impl Editor {
                 let value = value.trim();
                 if let Some(ed) = ed.upgrade()
                     && !value.is_empty()
-                    && value != BACKGROUND
+                    && !is_background_layer(value)
                     && value != old.as_str()
                 {
                     ed.change_doc(|doc| {
@@ -821,7 +898,7 @@ impl Editor {
                                 doc.resize_image_nearest(pair.0, pair.1);
                             }
                         } else {
-                            doc.resize_canvas(pair.0, pair.1);
+                            resize_paper(doc, pair.0, pair.1);
                         }
                     });
                 }
@@ -1137,6 +1214,95 @@ mod tests {
         toggle_background(&mut d);
         assert_eq!(d.pixel(1, 1), [255, 17, 200, 255]);
     }
+    #[test]
+    fn paper_expansion_extends_only_background_and_round_trips_history() {
+        let mut d = blank(2, 2);
+        setup_background(&mut d, [11, 21, 31, 255]);
+        // An erased pixel in the old backdrop must stay transparent even
+        // though its new rows/columns receive the background colour.
+        d.layers[0].pixels[4..8].copy_from_slice(&[7, 37, 71, 0]);
+        d.layers[1].pixels[..8].copy_from_slice(&[91, 23, 44, 128, 22, 33, 99, 0]);
+        d.add_layer();
+        d.layers[2].pixels[..4].copy_from_slice(&[101, 102, 103, 255]);
+        d.toggle_layer(2);
+        let before = d.layers.clone();
+        let original_active = d.active;
+        assert!(d.edit_if_changed(|doc| resize_paper(doc, 4, 3)));
+        assert_eq!((d.width, d.height, d.active), (4, 3, original_active));
+        for (i, layer) in d.layers.iter().enumerate() {
+            assert_eq!(layer.name, before[i].name);
+            assert_eq!(layer.visible, before[i].visible);
+            for y in 0..3 {
+                for x in 0..4 {
+                    let p = (y * 4 + x) * 4;
+                    if x < 2 && y < 2 {
+                        let j = (y * 2 + x) * 4;
+                        assert_eq!(&layer.pixels[p..p + 4], &before[i].pixels[j..j + 4]);
+                    } else {
+                        let expected = if i == 0 { [11, 21, 31, 255] } else { [0; 4] };
+                        assert_eq!(layer.pixels[p..p + 4], expected);
+                    }
+                }
+            }
+        }
+        let after = d.layers.clone();
+        assert!(d.undo() && !d.can_undo());
+        assert_eq!((d.width, d.height, d.active), (2, 2, original_active));
+        assert_eq!(d.layers, before);
+        assert!(d.redo() && !d.can_redo());
+        assert_eq!((d.width, d.height, d.active), (4, 3, original_active));
+        assert_eq!(d.layers, after);
+    }
+
+    #[test]
+    fn paper_expansion_does_not_flatten_a_hidden_background() {
+        let mut d = blank(2, 2);
+        setup_background(&mut d, [11, 21, 31, 255]);
+        toggle_background(&mut d);
+        assert!(!canvas_matte(&d).visible);
+        resize_paper(&mut d, 3, 5);
+        assert!(d.flatten().iter().all(|&b| b == 0));
+        toggle_background(&mut d);
+        assert_eq!(&d.flatten()[(14 * 4)..], &[11, 21, 31, 255]);
+    }
+
+    #[test]
+    fn paper_continues_imported_paint_background_color_and_alpha() {
+        let mut d = blank(2, 2);
+        d.layers[0].name = crate::paint_import::PAINT_BACKGROUND.into();
+        let fill = [44, 99, 123, 32];
+        d.set_background(fill);
+        assert!(canvas_matte(&d).visible);
+        resize_paper(&mut d, 3, 5);
+        assert_eq!(&d.layers[0].pixels[14 * 4..], &fill);
+        assert_eq!(&d.flatten()[14 * 4..], &fill);
+    }
+
+    #[test]
+    fn paper_resize_crops_without_resampling_and_respects_import_alpha() {
+        let mut opaque = Document::from_rgba(2, 2, [12, 73, 193, 255].repeat(4)).unwrap();
+        resize_paper(&mut opaque, 1, 3);
+        assert_eq!(
+            opaque.layers[0].pixels.as_slice(),
+            [12, 73, 193, 255, 12, 73, 193, 255, 255, 255, 255, 255],
+        );
+        let mut alpha = Document::from_rgba(2, 1, vec![7, 13, 19, 63, 23, 111, 32, 0]).unwrap();
+        resize_paper(&mut alpha, 3, 2);
+        assert_eq!(
+            alpha.layers[0].pixels.as_slice(),
+            [
+                7, 13, 19, 63, 23, 111, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ]
+        );
+        resize_paper(&mut alpha, 1, 1);
+        assert_eq!(alpha.layers[0].pixels.as_slice(), [7, 13, 19, 63]);
+        resize_paper(&mut alpha, 2, 1);
+        assert_eq!(
+            alpha.layers[0].pixels.as_slice(),
+            [7, 13, 19, 63, 0, 0, 0, 0]
+        );
+    }
+
     #[test]
     fn normal_drawing_is_not_a_project_by_default() {
         let mut d = blank(3, 3);

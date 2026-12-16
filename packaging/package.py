@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import datetime
+from email.utils import format_datetime
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -26,6 +28,9 @@ EPOCH = int(os.environ.get("SOURCE_DATE_EPOCH", "1797379200"))
 GNOME = "50"
 ARCH = platform.machine()
 BASE = f"RPaint-{VERSION}-{ARCH}"
+REPOSITORY = "dmitrykalinin5/RPaint"
+UPDATE_INFO = f"gh-releases-zsync|{REPOSITORY.replace('/', '|')}|latest|RPaint-*-{ARCH}.AppImage.zsync"
+IMAGE_URL = f"https://github.com/{REPOSITORY}/releases/download/v{VERSION}/{BASE}.AppImage"
 # Only the AppImage path needs these. Validate both the size and official SHA-256
 # before running a tool, even when supplied locally with --tool-dir.
 TOOLS = {
@@ -128,7 +133,41 @@ def stage(prefix, binary):
             put(share / "licenses/rpaint" / name, path.read_bytes())
 
 
-def appimage(work, binary, tool_dir):
+def prepare_zsync(image):
+    """Validate pinned zsyncmake's output, normalizing only its wall-clock timestamp."""
+    sidecar = image.with_suffix(".AppImage.zsync")
+    header, separator, blocks = sidecar.read_bytes().partition(b"\n\n")
+    if not separator or not blocks:
+        raise ValueError("Missing zsync header or block checksums")
+    fields = {}
+    for line in header.decode("ascii").split("\n"):
+        key, sep, value = line.partition(": ")
+        if not sep or key in fields:
+            raise ValueError("Invalid or duplicate zsync header")
+        fields[key] = value
+    # The zsync protocol uses SHA-1 for comparison, not for authenticating
+    # downloads. Both files also go in the independent SHA-256 manifest.
+    with image.open("rb") as stream:
+        digest = hashlib.file_digest(stream, lambda: hashlib.sha1(usedforsecurity=False))
+    length = image.stat().st_size
+    expected = {"zsync": "0.6.2", "Filename": image.name, "Length": str(length),
+                "URL": IMAGE_URL, "SHA-1": digest.hexdigest()}
+    if (fields.keys() != expected.keys() | {"MTime", "Blocksize", "Hash-Lengths"}
+            or any(fields[k] != v for k, v in expected.items())):
+        raise ValueError("Unexpected zsync metadata, release URL or image digest")
+    size = int(fields["Blocksize"])
+    seq, weak, strong = (int(n) for n in fields["Hash-Lengths"].split(","))
+    if (size <= 0 or size & (size - 1) or seq not in (1, 2)
+            or not (1 <= weak <= 4 and 1 <= strong <= 16)
+            or len(blocks) != ((length + size - 1) // size) * (weak + strong)):
+        raise ValueError("Invalid zsync block table")
+    fields["MTime"] = format_datetime(datetime.datetime.fromtimestamp(EPOCH, datetime.timezone.utc))
+    normalized = "\n".join(f"{key}: {value}" for key, value in fields.items())
+    sidecar.write_bytes(normalized.encode("ascii") + separator + blocks)
+    return sidecar
+
+
+def appimage(work, binary, tool_dir, updates=False):
     builder = prepare_tool("appimagetool", tool_dir, work)
     runtime = prepare_tool("type2-runtime", tool_dir, work)
     tree = work / "RPaint.AppDir"
@@ -143,12 +182,19 @@ def appimage(work, binary, tool_dir):
     put(tree / f"{APP_ID}.svg", (PACKAGING / f"{APP_ID}.svg").read_bytes())
     (tree / ".DirIcon").symlink_to(f"{APP_ID}.svg")
     output = work / f"{BASE}.AppImage"
-    env = dict(os.environ, ARCH=ARCH, APPIMAGE_EXTRACT_AND_RUN="1", SOURCE_DATE_EPOCH=str(EPOCH))
+    # Keep both extract-and-run caches inside this build's private temporary
+    # directory; do not reuse an extraction left by another build in /tmp.
+    env = dict(os.environ, ARCH=ARCH, APPIMAGE_EXTRACT_AND_RUN="1", TMPDIR=str(work),
+               SOURCE_DATE_EPOCH=str(EPOCH))
     for k in ("APPDIR", "APPIMAGE", "APPIMAGE_EXTRACT_AND_RUN_NO_CLEANUP", "NO_CLEANUP"):
         env.pop(k, None)
-    run(builder, "--runtime-file", runtime, "-n", "--mksquashfs-opt=-no-xattrs",
+    feed = ["--updateinformation", UPDATE_INFO, "--file-url", IMAGE_URL] if updates else []
+    run(builder, "--runtime-file", runtime, "-n", *feed, "--mksquashfs-opt=-no-xattrs",
         "--mksquashfs-opt=-processors", "--mksquashfs-opt=2", tree, output, env=env, cwd=work)
-    offset = int(run(output, "--appimage-offset", capture=True))
+    # Runtime queries must not be forwarded to the editor by extract-and-run.
+    runtime_env = env.copy()
+    runtime_env.pop("APPIMAGE_EXTRACT_AND_RUN")
+    offset = int(run(output, "--appimage-offset", env=runtime_env, capture=True))
     with output.open("rb") as stream:
         header = stream.read(20)
         stream.seek(offset)
@@ -168,7 +214,8 @@ def appimage(work, binary, tool_dir):
         if not valid:
             raise ValueError(f"AppImage extraction mismatch: {source.relative_to(tree)}")
     check_version(output, env=env)
-    if run(output, "--appimage-updateinformation", capture=True):
+    embedded = run(output, "--appimage-updateinformation", env=runtime_env, capture=True)
+    if embedded != (UPDATE_INFO if updates else ""):
         raise ValueError("Unexpected AppImage update source")
     return output
 
@@ -220,12 +267,19 @@ def publish(files, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--format", choices=("appimage", "flatpak", "both"), default="both")
+    parser.add_argument("--appimage-updates", action="store_true",
+                        help="embed the official GitHub stable feed and produce a .zsync file")
     parser.add_argument("--binary", type=Path, default=PROJECT / "target/release/rpaint")
     parser.add_argument("--output", type=Path, default=PROJECT / "dist")
     tools = parser.add_mutually_exclusive_group()
     tools.add_argument("--tool-dir", type=Path, help="directory with the two pinned AppImage tools")
     tools.add_argument("--download-tools", action="store_true", help="download and verify the pinned tools")
     args = parser.parse_args()
+    if args.appimage_updates:
+        if args.format == "flatpak":
+            parser.error("--appimage-updates requires an AppImage build")
+        if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", VERSION):
+            parser.error("AppImage updates are for stable X.Y.Z versions only")
     binary = args.binary.resolve(strict=True)
     if platform.system() != "Linux":
         parser.error("build these packages on Linux")
@@ -244,9 +298,11 @@ def main():
         work = Path(directory).resolve()
         outputs = []
         if args.format != "flatpak":
-            outputs.append(appimage(work, binary, args.tool_dir))
+            outputs.append(appimage(work, binary, args.tool_dir, args.appimage_updates))
         if args.format != "appimage":
             outputs.append(flatpak(work, binary))
+        if args.appimage_updates:
+            outputs.append(prepare_zsync(outputs[0]))
         format_suffix = "" if args.format == "both" else f".{args.format}"
         sums = work / f"SHA256SUMS-{VERSION}-{ARCH}{format_suffix}"
         sums.write_text("".join(f"{sha(p)}  {p.name}\n" for p in outputs), encoding="utf-8")

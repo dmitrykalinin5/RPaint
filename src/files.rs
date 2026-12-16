@@ -3,6 +3,7 @@
 //! RGB beneath fully transparent pixels. No browser, GDK plugin or network I/O.
 
 use crate::engine::{Document, Layer, MAX_PIXELS, MAX_SIDE};
+use crate::paint_import;
 use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
 use image::{
     DynamicImage, ExtendedColorType, ImageDecoder, ImageFormat, ImageReader, Limits,
@@ -51,6 +52,23 @@ fn extension(path: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase()
+}
+
+/// Keep renamed Microsoft Paint projects on the same Save As path as .paint.
+/// A recent item can have been replaced by a FIFO since it was opened.
+pub fn is_paint_source(path: &Path) -> bool {
+    if extension(path) == "paint" {
+        return true;
+    }
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    file.metadata().is_ok_and(|m| m.is_file())
+        && read_exact::<32>(&mut file).is_ok_and(|header| &header == paint_import::FTYP)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,7 +155,11 @@ pub fn open(path: &Path) -> Result<Document, String> {
     let file = File::open(path).map_err(read_err)?;
     check(file.metadata().map_err(read_err)?)?;
     let mut input = BufReader::new(file);
-    if input.fill_buf().map_err(read_err)?.starts_with(MAGIC) {
+    let head = input.fill_buf().map_err(read_err)?;
+    if head.starts_with(paint_import::FTYP) || extension(path) == "paint" {
+        return paint_import::read(input).map_err(str::to_owned);
+    }
+    if head.starts_with(MAGIC) {
         return read_project(input);
     }
     let mut reader = ImageReader::new(input)
@@ -192,6 +214,9 @@ pub fn open(path: &Path) -> Result<Document, String> {
 /// callers should use Save As on the imported picture. The on-disk safety check
 /// in save() also protects a newly chosen destination that happens to be animated.
 pub fn requires_copy(path: &Path) -> bool {
+    if extension(path) == "paint" {
+        return true;
+    }
     let checked = || -> Option<bool> {
         let file = File::open(path).ok()?;
         let meta = file.metadata().ok()?;
@@ -200,6 +225,9 @@ pub fn requires_copy(path: &Path) -> bool {
         }
         let mut input = BufReader::new(file);
         let head = input.fill_buf().ok()?;
+        if head.starts_with(paint_import::FTYP) {
+            return Some(true);
+        }
         if head.starts_with(MAGIC) {
             return Some(extension(path) != "rpaint");
         }
@@ -293,6 +321,9 @@ pub fn save(path: &Path, doc: &Document) -> Result<(), String> {
 }
 
 pub fn save_with_options(path: &Path, doc: &Document, options: SaveOptions) -> Result<(), String> {
+    if extension(path) == "paint" {
+        return Err("Проекты Microsoft Paint доступны только для чтения. Сохраните копию в формате .rpaint.".into());
+    }
     let profile = export_profile(path).ok_or(BAD_FORMAT)?;
     if profile == ExportProfile::Jpeg && !(1..=100).contains(&options.jpeg_quality) {
         return Err("Качество JPEG должно быть от 1 до 100.".into());
@@ -661,6 +692,34 @@ mod tests {
         doc.layers[2].pixels[8..12].copy_from_slice(&[42, 0, 25, 117]);
         doc.active = 1;
         doc
+    }
+
+    #[test]
+    fn paint_import_is_read_only_even_when_renamed_and_saves_as_native_project() {
+        let d = Scratch::new();
+        let source = include_bytes!("../tests/fixtures/mspaint/sample.paint");
+        let native = d.0.join("Копия.rpaint");
+        let paint = d.0.join("Оригинал.PaInT");
+        assert!(is_paint_source(&paint));
+        assert!(requires_copy(&paint));
+        assert_eq!(export_profile(&paint), None);
+        assert!(save(&paint, &sample()).is_err());
+        assert!(!paint.exists());
+        for path in [paint, d.0.join("renamed.png"), d.0.join("renamed.rpaint")] {
+            fs::write(&path, source).unwrap();
+            let doc = open(&path).unwrap();
+            assert_eq!((doc.width, doc.height, doc.layers.len()), (333, 271, 5));
+            assert!(is_paint_source(&path));
+            assert!(requires_copy(&path));
+            assert!(save(&path, &doc).is_err());
+            assert_eq!(fs::read(&path).unwrap(), source);
+            save(&native, &doc).unwrap();
+            let restored = open(&native).unwrap();
+            assert!(!is_paint_source(&native));
+            assert!(!requires_copy(&native));
+            assert_eq!(restored.active, doc.active);
+            assert_eq!(restored.layers, doc.layers);
+        }
     }
 
     #[test]

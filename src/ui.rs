@@ -16,6 +16,7 @@ type Recent = Rc<RefCell<Vec<Color>>>;
 pub struct Ui {
     pub window: gtk::ApplicationWindow,
     pub canvas: gtk::DrawingArea,
+    pub canvas_resize_preview: gtk::DrawingArea,
     pub layers: gtk::ListBox,
     pub layer_panel: gtk::Box,
     pub status: gtk::Label,
@@ -2099,7 +2100,17 @@ pub fn build(app: &gtk::Application, on: On) -> Ui {
         .child(&text_overlay)
         .build();
     scroller.set_widget_name("rp-scroller");
-    work.append(&scroller);
+    // A non-interactive preview can extend past the old canvas allocation
+    // without measuring a larger canvas and shifting the document mid-drag.
+    let workspace_overlay = gtk::Overlay::new();
+    workspace_overlay.set_hexpand(true);
+    workspace_overlay.set_vexpand(true);
+    workspace_overlay.set_child(Some(&scroller));
+    let canvas_resize_preview = gtk::DrawingArea::new();
+    canvas_resize_preview.set_can_target(false);
+    canvas_resize_preview.set_visible(false);
+    workspace_overlay.add_overlay(&canvas_resize_preview);
+    work.append(&workspace_overlay);
     let (layer_panel, layers) = layer_dock(&on);
     if let Some((_, b)) = ribbon.icons.iter().find(|r| r.0 == "layers") {
         let button = b.downgrade();
@@ -2117,6 +2128,7 @@ pub fn build(app: &gtk::Application, on: On) -> Ui {
     let ui = Ui {
         window: win,
         canvas,
+        canvas_resize_preview,
         layers,
         layer_panel,
         status,
