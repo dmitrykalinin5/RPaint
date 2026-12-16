@@ -1,0 +1,986 @@
+use super::*;
+use std::path::Path;
+
+pub(super) type Continuation = Box<dyn FnOnce(&Rc<Editor>)>;
+pub(super) const BACKGROUND: &str = "Фон · RPaint";
+
+pub(super) fn blank(w: u32, h: u32) -> Document {
+    let mut doc = Document::new(w, h);
+    // Keep a separate backdrop. Hiding or changing it must not change drawn pixels.
+    if u64::from(w) * u64::from(h) <= 32 * 1024 * 1024 {
+        doc.layers[0].name = BACKGROUND.into();
+        doc.add_layer();
+        if doc.layers.len() > 1 {
+            doc.layers[1].name = "Слой 1".into();
+        }
+    }
+    doc
+}
+fn has_background(d: &Document) -> bool {
+    d.layers.len() > 1 && d.layers.first().is_some_and(|l| l.name == BACKGROUND)
+}
+fn uniform_background(d: &Document) -> bool {
+    let bg = &d.layers[0].pixels;
+    bg.get(0..4)
+        .is_some_and(|first| bg.as_chunks::<4>().0.iter().all(|p| p == first))
+}
+fn setup_background(d: &mut Document, p: Color) {
+    if has_background(d) && uniform_background(d) {
+        d.set_background(p);
+    } else {
+        let n = d.layers.len();
+        let rename_old = has_background(d);
+        d.insert_background(p);
+        if d.layers.len() > n {
+            if rename_old {
+                d.layers[1].name = "Сохранённый фон".into();
+            }
+            d.layers[0].name = BACKGROUND.into();
+        }
+    }
+}
+pub(super) fn toggle_background(d: &mut Document) {
+    if has_background(d) {
+        d.set_background_visible(!d.layers[0].visible);
+    } else if d.can_add_layer() {
+        let n = d.layers.len();
+        setup_background(d, WHITE);
+        if d.layers.len() > n {
+            d.toggle_layer(0);
+        }
+    }
+}
+impl Editor {
+    pub(super) fn workflow(self: &Rc<Self>, a: &str) {
+        match a {
+            "open" => self.guard(Box::new(|ed| ed.choose_open(false))),
+            "save" => self.save_then(false, false, None),
+            "save-as" => self.save_then(true, false, None),
+            "save-project" => self.save_then(true, true, None),
+            "paste-from" => self.choose_open(true),
+            "print" => self.print_document(),
+            "resize" => self.sizing("Масштаб и наклон", true),
+            "image-properties" => self.sizing("Свойства изображения", false),
+            "image-skew" => self.skew_dialog(false),
+            "rotate-custom" | "rotate-arbitrary" => self.skew_dialog(true),
+            "edit-color" | "edit-color-secondary" | "background-color" => self.pick_color(a),
+            _ => {}
+        }
+    }
+    pub(super) fn guard(self: &Rc<Self>, then: Continuation) {
+        self.finish_paste();
+        if !self.state.borrow().dirty {
+            then(self);
+            return;
+        }
+        let d = gtk::MessageDialog::builder()
+            .transient_for(&self.ui().window)
+            .modal(true)
+            .message_type(gtk::MessageType::Question)
+            .text("Сохранить изменения?")
+            .secondary_text("Несохранённые изменения будут потеряны.")
+            .build();
+        d.add_buttons(&[
+            ("Отмена", gtk::ResponseType::Cancel),
+            ("Не сохранять", gtk::ResponseType::Reject),
+            ("Сохранить", gtk::ResponseType::Accept),
+        ]);
+        d.set_default_response(gtk::ResponseType::Accept);
+        let once = RefCell::new(Some(then));
+        let weak = Rc::downgrade(self);
+        d.connect_response(move |d, r| {
+            d.close();
+            let (Some(ed), Some(f)) = (weak.upgrade(), once.borrow_mut().take()) else {
+                return;
+            };
+            match r {
+                gtk::ResponseType::Accept => ed.save_then(false, false, Some(f)),
+                gtk::ResponseType::Reject => f(&ed),
+                _ => {}
+            }
+        });
+        d.present();
+    }
+    fn error(&self, heading: &str, detail: &str) {
+        let dlg = gtk::MessageDialog::builder()
+            .transient_for(&self.ui().window)
+            .modal(true)
+            .message_type(gtk::MessageType::Error)
+            .buttons(gtk::ButtonsType::Close)
+            .text(heading)
+            .secondary_text(detail)
+            .build();
+        dlg.connect_response(|d, _| d.close());
+        dlg.present();
+    }
+    pub(super) fn open_path(self: &Rc<Self>, path: PathBuf) {
+        match files::open(&path) {
+            Ok(doc) => {
+                self.state.borrow_mut().loaded(doc, Some(path));
+                self.refresh();
+            }
+            Err(err) => self.error("Не удалось открыть изображение", &err),
+        }
+    }
+    fn filters(chooser: &gtk::FileChooserNative, save: bool, preferred: &str) {
+        let all = gtk::FileFilter::new();
+        all.set_name(Some("Поддерживаемые изображения и проекты"));
+        let mut chosen = None;
+        for (name, exts) in files::FORMATS {
+            let f = gtk::FileFilter::new();
+            f.set_name(Some(name));
+            for ext in *exts {
+                f.add_pattern(&format!("*.{ext}"));
+                f.add_pattern(&format!("*.{}", ext.to_ascii_uppercase()));
+                all.add_pattern(&format!("*.{ext}"));
+                all.add_pattern(&format!("*.{}", ext.to_ascii_uppercase()));
+            }
+            if save && exts.contains(&preferred) {
+                chosen = Some(f.clone());
+            }
+            chooser.add_filter(&f);
+        }
+        if !save {
+            let any = gtk::FileFilter::new();
+            any.set_name(Some("Все файлы"));
+            any.add_pattern("*");
+            chooser.add_filter(&all);
+            chooser.add_filter(&any);
+            chooser.set_filter(&all);
+        } else if let Some(f) = chosen {
+            chooser.set_filter(&f);
+        }
+    }
+    fn choose_open(self: &Rc<Self>, paste: bool) {
+        let d = gtk::FileChooserNative::new(
+            Some(if paste {
+                "Вставить из файла"
+            } else {
+                "Открыть изображение"
+            }),
+            Some(&self.ui().window),
+            gtk::FileChooserAction::Open,
+            Some("Открыть"),
+            Some("Отмена"),
+        );
+        Self::filters(&d, false, "");
+        let weak = Rc::downgrade(self);
+        d.connect_response(move |d, r| {
+            let path = d.file().and_then(|f| f.path());
+            d.destroy();
+            if r != gtk::ResponseType::Accept {
+                return;
+            }
+            let Some(ed) = weak.upgrade() else { return };
+            let Some(path) = path else {
+                ed.error("Файл недоступен", "Выберите файл на этом компьютере.");
+                return;
+            };
+            if paste {
+                match files::open(&path) {
+                    Ok(doc) => ed.insert_pixels(doc.width, doc.height, &doc.flatten()),
+                    Err(err) => ed.error("Не удалось вставить изображение", &err),
+                }
+            } else {
+                ed.open_path(path);
+            }
+        });
+        d.show();
+    }
+    fn save_then(self: &Rc<Self>, always_dialog: bool, project: bool, then: Option<Continuation>) {
+        let (current, layered) = {
+            let s = self.state.borrow();
+            (s.file.clone(), needs_project(&s.doc))
+        };
+        let raster = |p: &Path| {
+            !p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("rpaint"))
+        };
+        let safe_current = current.as_ref().filter(|p| !files::requires_copy(p));
+        if !always_dialog
+            && !project
+            && let Some(out) = safe_current.filter(|p| !layered || !raster(p))
+        {
+            self.write(out.clone(), then, false);
+            return;
+        }
+        let preferred = if project || layered {
+            "rpaint"
+        } else {
+            safe_current
+                .and_then(|p| p.extension().and_then(|s| s.to_str()))
+                .unwrap_or("png")
+        };
+        let name = current
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|n| n.to_str())
+            .unwrap_or("Без имени");
+        let duplicate = current.is_some() && safe_current.is_none();
+        let d = gtk::FileChooserNative::new(
+            Some(if preferred == "rpaint" {
+                "Сохранить проект"
+            } else {
+                "Сохранить как"
+            }),
+            Some(&self.ui().window),
+            gtk::FileChooserAction::Save,
+            Some("Сохранить"),
+            Some("Отмена"),
+        );
+        Self::filters(&d, true, preferred);
+        d.set_current_name(&format!(
+            "{name}{}.{preferred}",
+            if duplicate { " — копия" } else { "" }
+        ));
+        let default = preferred.to_ascii_lowercase();
+        let proposed = format!(
+            "{name}{}.{preferred}",
+            if duplicate { " — копия" } else { "" }
+        );
+        let after = RefCell::new(then);
+        let weak = Rc::downgrade(self);
+        d.connect_response(move |d,r|{
+            let path=d.file().and_then(|f|f.path());
+            let filtername=d.filter().and_then(|f|f.name());
+            d.destroy();
+            if r!=gtk::ResponseType::Accept{return;}
+            let Some(ed)=weak.upgrade()else{return};
+            let Some(mut out)=path else{ed.error("Папка недоступна","Выберите локальный файл.");return;};
+            let ext=filtername.as_ref().and_then(|n|files::FORMATS.iter().find(|f|f.0==n.as_str())).map(|t|t.1[0]).unwrap_or(&default);
+            let unchanged=out.file_name().is_some_and(|n|n==std::ffi::OsStr::new(&proposed));
+            let portal=std::env::var_os("FLATPAK_ID").is_some()||out.starts_with(glib::user_runtime_dir().join("doc"));
+            let appended=out.extension().is_none()||unchanged&&ext!=default;
+            if appended {
+                if portal {
+                    ed.error("Укажите расширение","В файловом диалоге введите полное имя с расширением выбранного формата.");return;
+                }
+                out.set_extension(ext);
+            }
+            if duplicate && current.as_ref().is_some_and(|p|same_path(p,&out)) {
+                ed.error("Исходник не перезаписан","Оригинал содержит данные, которые нельзя сохранить в текущем виде. Выберите другое имя для редактируемой копии.");return;
+            }
+            let flatten=layered&&raster(&out);
+            let overwrite=appended&&out.exists();
+            let after=after.borrow_mut().take();
+            if flatten||overwrite{
+                let question=gtk::MessageDialog::builder().transient_for(&ed.ui().window).modal(true)
+                    .message_type(gtk::MessageType::Warning)
+                    .text(if overwrite{"Заменить существующий файл?"}else{"Экспортировать без слоёв?"})
+                    .secondary_text(if flatten{"Скрытые слои не попадут в экспорт. Для редактирования слоёв сохраните проект .rpaint."}else{"Файл с этим расширением уже существует."}).build();
+                question.add_buttons(&[("Отмена",gtk::ResponseType::Cancel),("Сохранить",gtk::ResponseType::Accept)]);
+                let once=RefCell::new(Some((out,after)));
+                let weak=Rc::downgrade(&ed);
+                question.connect_response(move |q,r|{
+                    q.close();if r==gtk::ResponseType::Accept
+                        && let (Some(ed),Some((out,after)))=(weak.upgrade(),once.borrow_mut().take()) {ed.write(out,after,flatten);}
+                });question.present();
+            }else{ed.write(out,after,false);}
+        });
+        d.show();
+    }
+    fn write(self: &Rc<Self>, out: PathBuf, then: Option<Continuation>, export_only: bool) {
+        let result = files::save(&out, &self.state.borrow().doc);
+        match result {
+            Ok(()) => {
+                if !export_only {
+                    let mut s = self.state.borrow_mut();
+                    s.file = Some(out);
+                    s.dirty = false;
+                }
+                self.refresh();
+                if let Some(then) = then {
+                    if export_only {
+                        // A flattened copy does not save the layered document.
+                        self.save_then(true, true, Some(then));
+                    } else {
+                        then(self);
+                    }
+                }
+            }
+            Err(err) => self.error("Не удалось сохранить файл", &err),
+        }
+    }
+    pub(super) fn clipboard(self: &Rc<Self>, action: &str) {
+        let board = self.ui().window.clipboard();
+        if action == "paste" {
+            let ed = Rc::downgrade(self);
+            board.read_texture_async(None::<&gio::Cancellable>, move |result| {
+                let Some(ed) = ed.upgrade() else {
+                    return;
+                };
+                match result {
+                    Ok(Some(tex)) => {
+                        let (w, h) = (tex.width() as u32, tex.height() as u32);
+                        if !Document::valid_size(w, h) {
+                            ed.error(
+                                "Изображение слишком большое",
+                                "Размеры изображения в буфере обмена превышают предел редактора.",
+                            );
+                            return;
+                        }
+                        if let Some(pix) = gdk::pixbuf_get_from_texture(&tex) {
+                            let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+                            let b = pix.read_pixel_bytes();
+                            let row = pix.rowstride() as usize;
+                            let ch = pix.n_channels() as usize;
+                            for y in 0..h as usize {
+                                let start = y * row;
+                                for p in b[start..start + w as usize * ch].chunks_exact(ch) {
+                                    rgba.extend_from_slice(&[
+                                        p[0],
+                                        p[1],
+                                        p[2],
+                                        p.get(3).copied().unwrap_or(255),
+                                    ]);
+                                }
+                            }
+                            ed.insert_pixels(w, h, &rgba);
+                        }
+                    }
+                    Ok(None) => ed.error(
+                        "Нет изображения в буфере обмена",
+                        "Скопируйте изображение и повторите вставку.",
+                    ),
+                    Err(err) => ed.error("Не удалось вставить изображение", &err.to_string()),
+                }
+            });
+            return;
+        }
+        let floating = {
+            let s = self.state.borrow();
+            s.floating.as_ref().map(|f| (f.area, f.pixels.clone()))
+        };
+        if let Some((area, pixels)) = floating {
+            let b = glib::Bytes::from_owned(pixels);
+            let tex = gdk::MemoryTexture::new(
+                area.w as i32,
+                area.h as i32,
+                gdk::MemoryFormat::R8g8b8a8,
+                &b,
+                area.w as usize * 4,
+            );
+            board.set_texture(&tex);
+            if action == "cut" {
+                let mut s = self.state.borrow_mut();
+                s.floating = None;
+                s.selection = None;
+                drop(s);
+                self.refresh();
+            }
+            return;
+        }
+        let (sel, pixels) = {
+            let s = self.state.borrow();
+            let sel = s.selection.clone().unwrap_or_else(|| Selection {
+                area: full(&s.doc),
+                path: None,
+            });
+            (
+                sel.clone(),
+                selection_pixels(&s, &sel, action == "copy-all"),
+            )
+        };
+        if pixels.len() != sel.area.w as usize * sel.area.h as usize * 4 || pixels.is_empty() {
+            return;
+        }
+        let b = glib::Bytes::from_owned(pixels);
+        let tex = gdk::MemoryTexture::new(
+            sel.area.w as i32,
+            sel.area.h as i32,
+            gdk::MemoryFormat::R8g8b8a8,
+            &b,
+            sel.area.w as usize * 4,
+        );
+        board.set_texture(&tex);
+        if action == "cut" {
+            self.change_doc(|d| edit::clear_selection(d, sel.area, sel.path.as_deref()));
+        }
+    }
+    fn insert_pixels(self: &Rc<Self>, w: u32, h: u32, rgba: &[u8]) {
+        self.finish_paste();
+        let mut s = self.state.borrow_mut();
+        let target_w = w.max(s.doc.width);
+        let target_h = h.max(s.doc.height);
+        if !fits(&s.doc, target_w, target_h) || rgba.len() != w as usize * h as usize * 4 {
+            drop(s);
+            self.error(
+                "Не хватает места на холсте",
+                "Размер изображения превышает предел для текущего числа слоёв.",
+            );
+            return;
+        }
+        let area = Rect { x: 0, y: 0, w, h };
+        s.tool = "select".into();
+        s.selection = Some(Selection { area, path: None });
+        s.floating = Some(Floating {
+            area,
+            pixels: rgba.to_vec(),
+            preview: surface(w, h, rgba),
+        });
+        drop(s);
+        self.refresh();
+    }
+    pub(super) fn finish_paste(&self) {
+        let mut s = self.state.borrow_mut();
+        let Some(f) = s.floating.take() else { return };
+        let dst = f.area;
+        let w = s
+            .doc
+            .width
+            .max((i64::from(dst.x) + i64::from(dst.w)).max(1) as u32);
+        let h = s
+            .doc
+            .height
+            .max((i64::from(dst.y) + i64::from(dst.h)).max(1) as u32);
+        s.doc.checkpoint();
+        if (w != s.doc.width || h != s.doc.height) && fits(&s.doc, w, h) {
+            s.doc.resize_canvas(w, h);
+        }
+        s.doc.paste(dst.x, dst.y, dst.w, dst.h, &f.pixels);
+        s.selection = None;
+        s.changed();
+    }
+    pub(super) fn rename_layer(self: &Rc<Self>, i: usize) {
+        let Some(old) = self
+            .state
+            .borrow()
+            .doc
+            .layers
+            .get(i)
+            .map(|l| l.name.clone())
+        else {
+            return;
+        };
+        if i == 0 && old == BACKGROUND {
+            return;
+        }
+        let dlg = self.dialog("Переименовать слой", "ОК");
+        let entry = gtk::Entry::new();
+        entry.set_max_length(96);
+        entry.set_text(&old);
+        entry.set_activates_default(true);
+        dialog_box(&dlg).append(&entry);
+        let ed = Rc::downgrade(self);
+        dlg.connect_response(move |d, r| {
+            if r == gtk::ResponseType::Accept {
+                let value = entry.text();
+                let value = value.trim();
+                if let Some(ed) = ed.upgrade()
+                    && !value.is_empty()
+                    && value != BACKGROUND
+                    && value != old.as_str()
+                {
+                    ed.change_doc(|doc| {
+                        if let Some(l) = doc.layers.get_mut(i) {
+                            l.name = value.to_owned();
+                        }
+                    });
+                }
+            }
+            d.close();
+        });
+        dlg.present();
+    }
+    fn dialog(&self, title: &str, apply: &str) -> gtk::Dialog {
+        let dlg = gtk::Dialog::with_buttons(
+            Some(title),
+            Some(&self.ui().window),
+            gtk::DialogFlags::MODAL,
+            &[
+                ("Отмена", gtk::ResponseType::Cancel),
+                (apply, gtk::ResponseType::Accept),
+            ],
+        );
+        dlg.set_default_response(gtk::ResponseType::Accept);
+        dlg.set_default_width(370);
+        dlg
+    }
+    fn pick_color(self: &Rc<Self>, kind: &str) {
+        let p = {
+            let s = self.state.borrow();
+            if kind == "edit-color-secondary" {
+                s.secondary
+            } else {
+                s.primary
+            }
+        };
+        let title = if kind == "background-color" {
+            "Цвет фона"
+        } else {
+            "Изменение цвета"
+        };
+        let d = gtk::ColorChooserDialog::new(Some(title), Some(&self.ui().window));
+        d.set_modal(true);
+        d.set_use_alpha(kind != "background-color");
+        d.set_rgba(&gdk::RGBA::new(
+            f32::from(p[0]) / 255.,
+            f32::from(p[1]) / 255.,
+            f32::from(p[2]) / 255.,
+            f32::from(p[3]) / 255.,
+        ));
+        let weak = Rc::downgrade(self);
+        let target = kind.to_string();
+        d.connect_response(move |dlg, ret| {
+            let q = dlg.rgba();
+            let b = |x: f32| (x * 255.).round() as u8;
+            let c = [b(q.red()), b(q.green()), b(q.blue()), b(q.alpha())];
+            dlg.close();
+            if ret != gtk::ResponseType::Ok {
+                return;
+            }
+            if let Some(ed) = weak.upgrade() {
+                if target == "background-color" {
+                    ed.change_doc(|doc| setup_background(doc, c));
+                } else {
+                    let mut s = ed.state.borrow_mut();
+                    if target == "edit-color-secondary" {
+                        s.secondary = c
+                    } else {
+                        s.primary = c
+                    };
+                    drop(s);
+                    ed.refresh();
+                }
+            }
+        });
+        d.present();
+    }
+    fn sizing(self: &Rc<Self>, title: &str, scale: bool) {
+        let (w, h) = {
+            let s = self.state.borrow();
+            (s.doc.width, s.doc.height)
+        };
+        let d = self.dialog(title, "ОК");
+        let box_ = dialog_box(&d);
+        let per = gtk::CheckButton::with_label("В процентах");
+        if scale {
+            box_.append(&per);
+        }
+        let lock = gtk::CheckButton::with_label("Сохранять пропорции");
+        lock.set_active(scale);
+        let width = gtk::SpinButton::with_range(1., f64::from(engine::MAX_SIDE), 1.);
+        width.set_value(f64::from(w));
+        let height = gtk::SpinButton::with_range(1., f64::from(engine::MAX_SIDE), 1.);
+        height.set_value(f64::from(h));
+        box_.append(&field("Ширина", &width));
+        box_.append(&field("Высота", &height));
+        box_.append(&lock);
+        let smooth = gtk::CheckButton::with_label("Сглаживание");
+        smooth.set_active(true);
+        if scale {
+            box_.append(&smooth);
+        } else {
+            let label = gtk::Label::new(Some("Меняет границы холста без растягивания рисунка."));
+            label.set_wrap(true);
+            label.set_xalign(0.);
+            box_.append(&label);
+        }
+        let busy = Rc::new(std::cell::Cell::new(false));
+        let h_weak = height.downgrade();
+        let ratio = f64::from(h) / f64::from(w);
+        let q = busy.clone();
+        let lk = lock.clone();
+        let p = per.clone();
+        width.connect_value_changed(move |x| {
+            if !lk.is_active() || q.get() {
+                return;
+            }
+            q.set(true);
+            if let Some(y) = h_weak.upgrade() {
+                y.set_value(if p.is_active() {
+                    x.value()
+                } else {
+                    (x.value() * ratio).round()
+                });
+            }
+            q.set(false);
+        });
+        let w_weak = width.downgrade();
+        let q = busy.clone();
+        let lk = lock.clone();
+        let p = per.clone();
+        height.connect_value_changed(move |y| {
+            if !lk.is_active() || q.get() {
+                return;
+            }
+            q.set(true);
+            if let Some(x) = w_weak.upgrade() {
+                x.set_value(if p.is_active() {
+                    y.value()
+                } else {
+                    (y.value() / ratio).round()
+                });
+            }
+            q.set(false);
+        });
+        let q = busy;
+        let xs = width.clone();
+        let ys = height.clone();
+        per.connect_toggled(move |check| {
+            q.set(true);
+            xs.set_value(if check.is_active() {
+                100.
+            } else {
+                f64::from(w)
+            });
+            ys.set_value(if check.is_active() {
+                100.
+            } else {
+                f64::from(h)
+            });
+            q.set(false);
+        });
+        let weak = Rc::downgrade(self);
+        d.connect_response(move |dlg, ret| {
+            if ret != gtk::ResponseType::Accept {
+                dlg.close();
+                return;
+            }
+            if let Some(ed) = weak.upgrade() {
+                let pair = if per.is_active() {
+                    (
+                        (f64::from(w) * width.value() / 100.).round().max(1.) as u32,
+                        (f64::from(h) * height.value() / 100.).round().max(1.) as u32,
+                    )
+                } else {
+                    (width.value_as_int() as u32, height.value_as_int() as u32)
+                };
+                if !fits(&ed.state.borrow().doc, pair.0, pair.1) {
+                    dlg.close();
+                    ed.error(
+                        "Слишком большой холст",
+                        "Уменьшите размеры или число слоёв.",
+                    );
+                    return;
+                }
+                dlg.close();
+                if pair != (w, h) {
+                    ed.state.borrow_mut().selection = None;
+                    ed.change_doc(|doc| {
+                        if scale {
+                            if smooth.is_active() {
+                                doc.resize_image(pair.0, pair.1);
+                            } else {
+                                doc.resize_image_nearest(pair.0, pair.1);
+                            }
+                        } else {
+                            doc.resize_canvas(pair.0, pair.1);
+                        }
+                    });
+                }
+            } else {
+                dlg.close();
+            }
+        });
+        d.present();
+    }
+    fn skew_dialog(self: &Rc<Self>, rotate: bool) {
+        let d = self.dialog(
+            if rotate {
+                "Поворот"
+            } else {
+                "Наклон"
+            },
+            "Применить",
+        );
+        let bx = dialog_box(&d);
+        let x = gtk::SpinButton::with_range(
+            if rotate { -360. } else { -89. },
+            if rotate { 360. } else { 89. },
+            1.,
+        );
+        x.set_digits(1);
+        let y = gtk::SpinButton::with_range(-89., 89., 1.);
+        y.set_digits(1);
+        bx.append(&field(
+            if rotate {
+                "Угол в градусах"
+            } else {
+                "По горизонтали, °"
+            },
+            &x,
+        ));
+        if !rotate {
+            bx.append(&field("По вертикали, °", &y));
+        }
+        let weak = Rc::downgrade(self);
+        d.connect_response(move |d, r| {
+            d.close();
+            if r != gtk::ResponseType::Accept {
+                return;
+            }
+            let Some(ed) = weak.upgrade() else { return };
+            let mut s = ed.state.borrow_mut();
+            if x.value() == 0. && (rotate || y.value() == 0.) {
+                return;
+            }
+            if rotate && let Some(sel) = s.selection.clone() {
+                let pix = selection_pixels(&s, &sel, false);
+                if let Some((w, h, pix)) =
+                    edit::rotate_pixels(sel.area.w, sel.area.h, &pix, x.value())
+                {
+                    let dx = sel.area.x + (sel.area.w as i32 - w as i32) / 2;
+                    let dy = sel.area.y + (sel.area.h as i32 - h as i32) / 2;
+                    s.doc.checkpoint();
+                    edit::clear_selection(&mut s.doc, sel.area, sel.path.as_deref());
+                    s.doc.paste(dx, dy, w, h, &pix);
+                    s.selection = Some(Selection {
+                        area: Rect { x: dx, y: dy, w, h },
+                        path: None,
+                    });
+                    s.changed();
+                    drop(s);
+                    ed.refresh();
+                    return;
+                }
+                drop(s);
+                ed.error(
+                    "Не удалось повернуть выделение",
+                    "Результат слишком большой.",
+                );
+                return;
+            }
+            // Transform a history-free copy. A rejected geometry must not consume undo/redo.
+            let mut preview = s.doc.preview_clone();
+            let ok = if rotate {
+                edit::rotate_arbitrary(&mut preview, x.value())
+            } else {
+                edit::skew(&mut preview, x.value(), y.value())
+            };
+            if !ok {
+                drop(s);
+                ed.error(
+                    "Размер результата превышает предел",
+                    "Уменьшите угол или размер изображения.",
+                );
+                return;
+            }
+            s.doc.checkpoint();
+            s.doc.width = preview.width;
+            s.doc.height = preview.height;
+            s.doc.layers = preview.layers;
+            s.doc.active = preview.active;
+            s.selection = None;
+            s.changed();
+            drop(s);
+            ed.refresh();
+        });
+        d.present();
+    }
+    pub(super) fn text_dialog(self: &Rc<Self>, origin: Point) {
+        let d = self.dialog("Текст", "Вставить");
+        d.set_default_width(500);
+        let bx = dialog_box(&d);
+        let font = gtk::FontButton::new();
+        font.set_font("Sans 22");
+        bx.append(&field("Шрифт и размер", &font));
+        let options = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let bold = gtk::CheckButton::with_label("Жирный");
+        let italic = gtk::CheckButton::with_label("Курсив");
+        let under = gtk::CheckButton::with_label("Подчеркнуть");
+        let bg = gtk::CheckButton::with_label("Фон");
+        for w in [&bold, &italic, &under, &bg] {
+            options.append(w);
+        }
+        bx.append(&options);
+        let align = gtk::DropDown::from_strings(&["Слева", "По центру", "Справа"]);
+        bx.append(&field("Выравнивание", &align));
+        let view = gtk::TextView::new();
+        view.set_wrap_mode(gtk::WrapMode::WordChar);
+        let scroll = gtk::ScrolledWindow::builder()
+            .min_content_height(128)
+            .child(&view)
+            .build();
+        bx.append(&scroll);
+        gtk::prelude::GtkWindowExt::set_focus(&d, Some(&view));
+        let weak = Rc::downgrade(self);
+        d.connect_response(move |d, r| {
+            d.close();
+            if r != gtk::ResponseType::Accept {
+                return;
+            }
+            let Some(ed) = weak.upgrade() else { return };
+            let b = view.buffer();
+            let text = b.text(&b.start_iter(), &b.end_iter(), true);
+            if text.is_empty() {
+                return;
+            }
+            let (colors, ww, hh) = {
+                let s = ed.state.borrow();
+                (
+                    (s.primary, s.secondary),
+                    s.doc.width as i32 - origin.0,
+                    s.doc.height as i32 - origin.1,
+                )
+            };
+            let mut desc = font
+                .font_desc()
+                .unwrap_or_else(|| gtk::pango::FontDescription::from_string("Sans 22"));
+            if bold.is_active() {
+                desc.set_weight(gtk::pango::Weight::Bold);
+            }
+            if italic.is_active() {
+                desc.set_style(gtk::pango::Style::Italic);
+            }
+            let style = TextStyle {
+                desc: &desc,
+                underline: under.is_active(),
+                alignment: match align.selected() {
+                    1 => gtk::pango::Alignment::Center,
+                    2 => gtk::pango::Alignment::Right,
+                    _ => gtk::pango::Alignment::Left,
+                },
+                fg: colors.0,
+                bg: bg.is_active().then_some(colors.1),
+            };
+            if let Some((w, h, bytes)) = text_pixels(&text, ww, hh, style) {
+                ed.change_doc(|doc| doc.paste(origin.0, origin.1, w, h, &bytes));
+            }
+        });
+        d.present();
+    }
+    #[allow(deprecated)]
+    fn print_document(&self) {
+        let s = self.state.borrow();
+        let Some(image) = surface(s.doc.width, s.doc.height, &s.doc.flatten()) else {
+            return;
+        };
+        let (w, h) = (f64::from(s.doc.width), f64::from(s.doc.height));
+        drop(s);
+        let print = gtk::PrintOperation::new();
+        print.set_n_pages(1);
+        print.connect_draw_page(move |_, ctx, _| {
+            let cc = ctx.cairo_context();
+            let z = (ctx.width() / w).min(ctx.height() / h);
+            cc.translate((ctx.width() - w * z) / 2., (ctx.height() - h * z) / 2.);
+            cc.scale(z, z);
+            let _ = cc.set_source_surface(&image, 0., 0.);
+            let _ = cc.paint();
+        });
+        if let Err(e) = print.run(
+            gtk::PrintOperationAction::PrintDialog,
+            Some(&self.ui().window),
+        ) {
+            self.error("Не удалось открыть печать", &e.to_string());
+        }
+    }
+}
+fn needs_project(doc: &Document) -> bool {
+    if doc.layers.len() <= 1 {
+        return false;
+    }
+    if !has_background(doc) || doc.layers.len() > 2 {
+        return true;
+    }
+    // An ordinary new drawing over a uniform backdrop behaves like a flattened raster.
+    let bg = &doc.layers[0].pixels;
+    bg.get(0..4)
+        .is_some_and(|px| bg.as_chunks::<4>().0.iter().any(|p| p != px))
+}
+fn fits(doc: &Document, w: u32, h: u32) -> bool {
+    Document::valid_size(w, h)
+        && u64::from(w) * u64::from(h) * doc.layers.len() as u64 <= 64 * 1024 * 1024
+}
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b
+        || match (a.canonicalize(), b.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+}
+fn dialog_box(d: &gtk::Dialog) -> gtk::Box {
+    let b = d.content_area();
+    b.set_spacing(12);
+    b.set_margin_top(16);
+    b.set_margin_bottom(16);
+    b.set_margin_start(16);
+    b.set_margin_end(16);
+    b
+}
+fn field<W: IsA<gtk::Widget>>(label: &str, w: &W) -> gtk::Box {
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let l = gtk::Label::new(Some(label));
+    l.set_hexpand(true);
+    l.set_xalign(0.);
+    b.append(&l);
+    b.append(w);
+    b
+}
+struct TextStyle<'a> {
+    desc: &'a gtk::pango::FontDescription,
+    underline: bool,
+    alignment: gtk::pango::Alignment,
+    fg: Color,
+    bg: Option<Color>,
+}
+fn text_pixels(text: &str, ww: i32, hh: i32, style: TextStyle<'_>) -> Option<(u32, u32, Vec<u8>)> {
+    if ww <= 0 || hh <= 0 {
+        return None;
+    }
+    let scratch = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).ok()?;
+    let cc = cairo::Context::new(&scratch).ok()?;
+    let layout = pangocairo::functions::create_layout(&cc);
+    layout.set_font_description(Some(style.desc));
+    layout.set_text(text);
+    layout.set_wrap(gtk::pango::WrapMode::WordChar);
+    layout.set_alignment(style.alignment);
+    if style.underline {
+        let attrs = gtk::pango::AttrList::new();
+        attrs.insert(gtk::pango::AttrInt::new_underline(
+            gtk::pango::Underline::Single,
+        ));
+        layout.set_attributes(Some(&attrs));
+    }
+    let natural = layout.pixel_size().0;
+    let width = (natural + 4).min(ww).max(1);
+    layout.set_width((width - 2).max(1) * gtk::pango::SCALE);
+    let h = (layout.pixel_size().1 + 4).min(hh).max(1);
+    let mut image = cairo::ImageSurface::create(cairo::Format::ARgb32, width, h).ok()?;
+    let ctx = cairo::Context::new(&image).ok()?;
+    if let Some(back) = style.bg {
+        color(&ctx, back);
+        let _ = ctx.paint();
+    }
+    color(&ctx, style.fg);
+    ctx.move_to(1., 1.);
+    pangocairo::functions::update_layout(&ctx, &layout);
+    pangocairo::functions::show_layout(&ctx, &layout);
+    drop(ctx);
+    let stride = image.stride() as usize;
+    let data = image.data().ok()?;
+    let mut rgba = Vec::with_capacity(width as usize * h as usize * 4);
+    for row in data.chunks_exact(stride).take(h as usize) {
+        for p in row[..width as usize * 4].as_chunks::<4>().0 {
+            let v = u32::from_ne_bytes(*p);
+            let a = v >> 24;
+            let u = |n: u32| (n * 255 + a / 2).checked_div(a).unwrap_or(0).min(255) as u8;
+            rgba.extend_from_slice(&[u((v >> 16) & 255), u((v >> 8) & 255), u(v & 255), a as u8]);
+        }
+    }
+    Some((width as u32, h as u32, rgba))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn added_background_never_erases_pixels() {
+        let mut d = Document::new(3, 3);
+        d.stroke(Brush::Pencil, (1, 1), (1, 1), 1, [255, 17, 200, 255]);
+        let old = d.layers[0].pixels.clone();
+        setup_background(&mut d, [0, 50, 0, 255]);
+        assert_eq!(d.layers[1].pixels, old);
+        toggle_background(&mut d);
+        assert_eq!(d.pixel(1, 1), [255, 17, 200, 255]);
+    }
+    #[test]
+    fn normal_drawing_is_not_a_project_by_default() {
+        let mut d = blank(3, 3);
+        assert!(has_background(&d));
+        assert!(!needs_project(&d));
+        d.add_layer();
+        assert!(needs_project(&d));
+    }
+}

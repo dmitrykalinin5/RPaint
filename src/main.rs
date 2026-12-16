@@ -1,0 +1,1619 @@
+mod edit;
+mod engine;
+mod files;
+mod ui;
+mod workflow;
+
+use engine::{Brush, Color, Document, Rect, Shape};
+use gtk::{cairo, gdk, gio, glib, prelude::*};
+use std::cell::{OnceCell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+type Point = (i32, i32);
+const APP_ID: &str = "io.github.dmitrykalinin5.RPaint";
+const PAD: f64 = 20.0;
+const BLACK: Color = [0, 0, 0, 255];
+const WHITE: Color = [255; 4];
+
+#[derive(Clone, Debug)]
+struct Selection {
+    area: Rect,
+    path: Option<Vec<Point>>,
+}
+struct Floating {
+    area: Rect,
+    pixels: Vec<u8>,
+    preview: Option<cairo::ImageSurface>,
+}
+#[derive(Clone)]
+enum Drag {
+    Stroke {
+        point: Point,
+        brush: Brush,
+        color: Color,
+    },
+    Shape {
+        from: Point,
+        to: Point,
+        kind: Shape,
+        secondary: bool,
+    },
+    Select {
+        start: Point,
+        end: Point,
+        free: Option<Vec<Point>>,
+    },
+    Move {
+        source: Selection,
+        start: Point,
+        end: Point,
+        copy: bool,
+    },
+    Position {
+        start: Point,
+        original: Rect,
+    },
+    Canvas {
+        horizontal: bool,
+        vertical: bool,
+        end: Point,
+    },
+}
+
+struct State {
+    doc: Document,
+    file: Option<PathBuf>,
+    tool: String,
+    primary: Color,
+    secondary: Color,
+    zoom: f64,
+    grid: bool,
+    rulers: bool,
+    transparent_selection: bool,
+    outline: bool,
+    shape_fill: bool,
+    selection: Option<Selection>,
+    floating: Option<Floating>,
+    polygon: Vec<Point>,
+    drag: Option<Drag>,
+    cursor: Option<Point>,
+    cache: Option<cairo::ImageSurface>,
+    dirty: bool,
+    revision: u64,
+    layer_signature: Option<(usize, Vec<(String, bool)>)>,
+    closing: bool,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            doc: workflow::blank(900, 600),
+            file: None,
+            tool: "pencil".into(),
+            primary: BLACK,
+            secondary: WHITE,
+            zoom: 1.0,
+            grid: false,
+            rulers: false,
+            transparent_selection: false,
+            outline: true,
+            shape_fill: false,
+            selection: None,
+            floating: None,
+            polygon: Vec::new(),
+            drag: None,
+            cursor: None,
+            cache: None,
+            dirty: false,
+            revision: 0,
+            layer_signature: None,
+            closing: false,
+        }
+    }
+}
+impl State {
+    fn changed(&mut self) {
+        self.cache = None;
+        self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+    fn loaded(&mut self, doc: Document, path: Option<PathBuf>) {
+        self.doc = doc;
+        self.file = path;
+        self.drag = None;
+        self.selection = None;
+        self.floating = None;
+        self.polygon.clear();
+        self.cache = None;
+        self.dirty = false;
+        self.layer_signature = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+    fn active_colors(&self, secondary: bool, opacity: f64) -> (Color, Color) {
+        let (mut front, mut back) = if secondary {
+            (self.secondary, self.primary)
+        } else {
+            (self.primary, self.secondary)
+        };
+        front[3] = (f64::from(front[3]) * opacity).round() as u8;
+        back[3] = (f64::from(back[3]) * opacity).round() as u8;
+        (front, back)
+    }
+}
+struct Editor {
+    ui: OnceCell<ui::Ui>,
+    state: RefCell<State>,
+}
+impl Editor {
+    fn ui(&self) -> &ui::Ui {
+        self.ui.get().expect("display constructed")
+    }
+    fn start(app: &gtk::Application) -> Rc<Self> {
+        let editor = Rc::new(Self {
+            ui: OnceCell::new(),
+            state: RefCell::new(State::default()),
+        });
+        let weak = Rc::downgrade(&editor);
+        let ui = ui::build(
+            app,
+            Rc::new(move |action| {
+                if let Some(ed) = weak.upgrade() {
+                    ed.action(action)
+                }
+            }),
+        );
+        assert!(editor.ui.set(ui).is_ok());
+        editor.wire();
+        editor.refresh();
+        editor
+    }
+    fn wire(self: &Rc<Self>) {
+        let u = self.ui();
+        let weak = Rc::downgrade(self);
+        u.canvas.set_draw_func(move |_, ctx, w, h| {
+            if let Some(ed) = weak.upgrade() {
+                ed.paint(ctx, w, h)
+            }
+        });
+        u.canvas.set_focusable(true);
+        let drag = gtk::GestureDrag::new();
+        drag.set_button(0);
+        drag.set_exclusive(true);
+        let weak = Rc::downgrade(self);
+        drag.connect_drag_begin(move |gesture, x, y| {
+            if let Some(ed) = weak.upgrade() {
+                let button = gesture.current_button();
+                if button == 1 || button == 3 {
+                    ed.ui().canvas.grab_focus();
+                    ed.begin(x, y, button == 3, gesture.current_event_state())
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        drag.connect_drag_update(move |gesture, dx, dy| {
+            if let (Some(ed), Some((x, y))) = (weak.upgrade(), gesture.start_point()) {
+                ed.drag_to(x + dx, y + dy, gesture.current_event_state());
+            }
+        });
+        let weak = Rc::downgrade(self);
+        drag.connect_drag_end(move |gesture, dx, dy| {
+            if let (Some(ed), Some((x, y))) = (weak.upgrade(), gesture.start_point()) {
+                ed.finish(x + dx, y + dy, gesture.current_event_state());
+            }
+        });
+        u.canvas.add_controller(drag);
+        let motion = gtk::EventControllerMotion::new();
+        let weak = Rc::downgrade(self);
+        motion.connect_motion(move |_, x, y| {
+            if let Some(ed) = weak.upgrade() {
+                let pos = {
+                    let s = ed.state.borrow();
+                    doc_point(&s, x, y)
+                };
+                let mut s = ed.state.borrow_mut();
+                s.cursor = Some(pos);
+                let preview = !s.polygon.is_empty() || s.rulers;
+                drop(s);
+                ed.status();
+                if preview {
+                    ed.ui().canvas.queue_draw();
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        motion.connect_leave(move |_| {
+            if let Some(ed) = weak.upgrade() {
+                ed.state.borrow_mut().cursor = None;
+                ed.status()
+            }
+        });
+        u.canvas.add_controller(motion);
+        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        scroll.connect_scroll(move |c, _, dy| {
+            if c.current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK)
+            {
+                if let Some(ed) = weak.upgrade() {
+                    if dy < 0.0 {
+                        ed.zoom_step(true)
+                    } else if dy > 0.0 {
+                        ed.zoom_step(false)
+                    }
+                }
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        u.scroller.add_controller(scroll);
+        let weak = Rc::downgrade(self);
+        u.zoom.connect_value_changed(move |z| {
+            if let Some(ed) = weak.upgrade() {
+                ed.state.borrow_mut().zoom = z.value() / 100.0;
+                ed.refresh();
+            }
+        });
+        let key = gtk::EventControllerKey::new();
+        key.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        key.connect_key_pressed(move |_, k, code, mods| {
+            let Some(ed) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+            let key = if ctrl && k.to_unicode().is_some_and(|c| !c.is_ascii()) {
+                gdk::Display::default()
+                    .and_then(|d| d.map_keycode(code))
+                    .and_then(|entries| {
+                        entries
+                            .into_iter()
+                            .map(|(_, key)| key.to_lower())
+                            .find(|key| key.to_unicode().is_some_and(|c| c.is_ascii_alphabetic()))
+                    })
+                    .or_else(|| {
+                        k.to_lower().to_unicode().and_then(|c| {
+                            "йцукенгшщзхъфывапролджэячсмитьбю"
+                                .chars()
+                                .position(|v| v == c)
+                                .and_then(|i| "qwertyuiop[]asdfghjkl;'zxcvbnm,.".chars().nth(i))
+                                .and_then(|v| gdk::Key::from_name(v.to_string()))
+                        })
+                    })
+                    .unwrap_or(k.to_lower())
+            } else {
+                k.to_lower()
+            };
+            let action = match (key, ctrl, shift) {
+                (gdk::Key::n, true, false) => "new",
+                (gdk::Key::o, true, false) => "open",
+                (gdk::Key::s, true, false) => "save",
+                (gdk::Key::s, true, true) | (gdk::Key::F12, false, _) => "save-as",
+                (gdk::Key::z, true, false) => "undo",
+                (gdk::Key::y, true, false) | (gdk::Key::z, true, true) => "redo",
+                (gdk::Key::x, true, false) => "cut",
+                (gdk::Key::c, true, false) => "copy",
+                (gdk::Key::c, true, true) => "copy-all",
+                (gdk::Key::v, true, false) => "paste",
+                (gdk::Key::a, true, false) => "select-all",
+                (gdk::Key::n, true, true) => "clear-canvas",
+                (gdk::Key::i, true, true) => "invert",
+                (gdk::Key::d, true, false) => "deselect",
+                (gdk::Key::e, true, false) => "image-properties",
+                (gdk::Key::w, true, false) => "resize",
+                (gdk::Key::p, true, false) => "print",
+                (gdk::Key::r, true, false) => "rulers",
+                (gdk::Key::g, true, false) => "grid",
+                (gdk::Key::h, true, true) => "background",
+                (gdk::Key::b, true, true) => "background-color",
+                (gdk::Key::Page_Up, true, _)
+                | (gdk::Key::plus, true, _)
+                | (gdk::Key::equal, true, _) => "zoom-in",
+                (gdk::Key::Page_Down, true, _) | (gdk::Key::minus, true, _) => "zoom-out",
+                (gdk::Key::_0, true, false) => "zoom-100",
+                (gdk::Key::F11, false, _) => "view-fullscreen",
+                (gdk::Key::Delete, false, _) => "delete",
+                (gdk::Key::Escape, false, _) => "deselect",
+                (gdk::Key::Return, false, _) if ed.state.borrow().floating.is_some() => {
+                    "commit-paste"
+                }
+                (gdk::Key::Return, false, _) if !ed.state.borrow().polygon.is_empty() => {
+                    "commit-polygon"
+                }
+                (gdk::Key::Return, false, _) if ed.state.borrow().selection.is_some() => "deselect",
+                _ => return glib::Propagation::Proceed,
+            };
+            ed.action(action);
+            glib::Propagation::Stop
+        });
+        u.window.add_controller(key);
+        let weak = Rc::downgrade(self);
+        u.window.connect_close_request(move |_| {
+            let Some(ed) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if ed.state.borrow().closing
+                || (!ed.state.borrow().dirty && ed.state.borrow().floating.is_none())
+            {
+                return glib::Propagation::Proceed;
+            }
+            ed.guard(Box::new(|ed| {
+                ed.state.borrow_mut().closing = true;
+                ed.ui().window.close();
+            }));
+            glib::Propagation::Stop
+        });
+    }
+    fn refresh(self: &Rc<Self>) {
+        let u = self.ui();
+        let (width, height, title, tool, p, sig) = {
+            let s = self.state.borrow();
+            let name = s
+                .file
+                .as_ref()
+                .and_then(|f| f.file_name())
+                .map(|x| x.to_string_lossy())
+                .unwrap_or("Без имени".into());
+            (
+                f64::from(s.doc.width) * s.zoom,
+                f64::from(s.doc.height) * s.zoom,
+                format!(
+                    "{}{name}",
+                    if s.dirty || s.floating.is_some() {
+                        "● "
+                    } else {
+                        ""
+                    }
+                ),
+                s.tool.clone(),
+                (s.primary, s.secondary),
+                (
+                    s.doc.active,
+                    s.doc
+                        .layers
+                        .iter()
+                        .map(|l| (l.name.clone(), l.visible))
+                        .collect::<Vec<_>>(),
+                ),
+            )
+        };
+        u.canvas
+            .set_content_width((width.ceil() + PAD * 2.0) as i32);
+        u.canvas
+            .set_content_height((height.ceil() + PAD * 2.0) as i32);
+        u.canvas.queue_draw();
+        u.set_title(&title);
+        u.sync(&tool, p.0, p.1);
+        {
+            let s = self.state.borrow();
+            u.history(
+                s.floating.is_some() || s.doc.can_undo(),
+                s.floating.is_none() && s.doc.can_redo(),
+            );
+        }
+        let changed = self.state.borrow().layer_signature.as_ref() != Some(&sig);
+        if changed {
+            self.state.borrow_mut().layer_signature = Some(sig.clone());
+            while let Some(w) = u.layers.first_child() {
+                u.layers.remove(&w);
+            }
+            for (i, (name, visible)) in sig.1.iter().enumerate().rev() {
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                row.add_css_class("rpaint-layer-row");
+                let eye = ui::layer_eye(*visible);
+                let weak = Rc::downgrade(self);
+                eye.connect_clicked(move |_| {
+                    if let Some(ed) = weak.upgrade() {
+                        ed.change_doc(|d| d.toggle_layer(i));
+                    }
+                });
+                let label = gtk::Button::with_label(name);
+                label.set_hexpand(true);
+                label.set_halign(gtk::Align::Fill);
+                if let Some(inner) = label.child().and_downcast::<gtk::Label>() {
+                    inner.set_max_width_chars(12);
+                    inner.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                }
+                label.set_tooltip_text(Some(name));
+                label.add_css_class(if i == sig.0 {
+                    "suggested-action"
+                } else {
+                    "flat"
+                });
+                let weak = Rc::downgrade(self);
+                label.connect_clicked(move |_| {
+                    if let Some(ed) = weak.upgrade() {
+                        let mut s = ed.state.borrow_mut();
+                        s.doc.active = i;
+                        s.selection = None;
+                        drop(s);
+                        ed.refresh();
+                    }
+                });
+                row.append(&eye);
+                row.append(&label);
+                let rename = ui::layer_rename();
+                let weak = Rc::downgrade(self);
+                rename.connect_clicked(move |_| {
+                    if let Some(ed) = weak.upgrade() {
+                        ed.rename_layer(i)
+                    }
+                });
+                row.append(&rename);
+                u.layers.append(&row);
+            }
+        }
+        self.status();
+    }
+    fn status(&self) {
+        let s = self.state.borrow();
+        let pos = s
+            .cursor
+            .filter(|&p| inside(&s.doc, p))
+            .map(|(x, y)| format!("{x}, {y} пкс"))
+            .unwrap_or_default();
+        let sel = s
+            .selection
+            .as_ref()
+            .map(|r| format!("       Выделение: {} × {}", r.area.w, r.area.h))
+            .unwrap_or_default();
+        self.ui().status.set_text(&format!(
+            "{pos}       {} × {} пкс{sel}",
+            s.doc.width, s.doc.height
+        ));
+    }
+    fn change_doc(self: &Rc<Self>, f: impl FnOnce(&mut Document)) {
+        {
+            let mut s = self.state.borrow_mut();
+            s.doc.checkpoint();
+            f(&mut s.doc);
+            s.changed();
+        }
+        self.refresh();
+    }
+    fn zoom_step(&self, bigger: bool) {
+        let z = self.ui().zoom.value();
+        let steps = [
+            10., 12.5, 25., 33., 50., 67., 75., 100., 125., 150., 200., 300., 400., 600., 800.,
+            1200., 1600.,
+        ];
+        let val = if bigger {
+            steps.into_iter().find(|&x| x > z + 0.001).unwrap_or(1600.)
+        } else {
+            steps
+                .into_iter()
+                .rev()
+                .find(|&x| x < z - 0.001)
+                .unwrap_or(10.)
+        };
+        self.ui().zoom.set_value(val);
+    }
+    fn action(self: &Rc<Self>, a: &str) {
+        if let Some((kind, hex)) = a.split_once(':') {
+            match kind {
+                "primary" | "secondary" => {
+                    if let Some(color) = parse_color(hex) {
+                        let mut s = self.state.borrow_mut();
+                        if kind == "primary" {
+                            s.primary = color
+                        } else {
+                            s.secondary = color
+                        }
+                    }
+                }
+                "outline" => self.state.borrow_mut().outline = hex != "none",
+                "fill-style" => self.state.borrow_mut().shape_fill = hex != "none",
+                _ => return,
+            }
+            self.refresh();
+            return;
+        }
+        let pending = self.state.borrow().floating.is_some();
+        if pending {
+            match a {
+                "deselect" | "delete" | "undo" => {
+                    let mut s = self.state.borrow_mut();
+                    s.floating = None;
+                    s.selection = None;
+                    s.drag = None;
+                    drop(s);
+                    self.refresh();
+                    return;
+                }
+                "commit-paste" => {
+                    self.finish_paste();
+                    self.refresh();
+                    return;
+                }
+                "copy" | "copy-all" | "cut" | "zoom-in" | "zoom-out" | "zoom-fit" | "zoom-100"
+                | "grid" | "rulers" | "layers" => {}
+                _ => self.finish_paste(),
+            }
+        }
+        match a {
+            "new" => self.guard(Box::new(|ed| {
+                ed.state
+                    .borrow_mut()
+                    .loaded(workflow::blank(900, 600), None);
+                ed.refresh();
+            })),
+            "open"
+            | "save"
+            | "save-as"
+            | "save-project"
+            | "paste-from"
+            | "print"
+            | "resize"
+            | "image-properties"
+            | "image-skew"
+            | "rotate-arbitrary"
+            | "edit-color"
+            | "edit-color-secondary"
+            | "background-color"
+            | "rotate-custom" => self.workflow(a),
+            "quit" => self.ui().window.close(),
+            "undo" | "redo" => {
+                let mut s = self.state.borrow_mut();
+                let changed = if a == "undo" {
+                    s.doc.can_undo() && s.doc.undo()
+                } else {
+                    s.doc.can_redo() && s.doc.redo()
+                };
+                if changed {
+                    s.selection = None;
+                    s.drag = None;
+                    s.polygon.clear();
+                    s.changed();
+                }
+            }
+            "cut" | "copy" | "copy-all" | "paste" => self.clipboard(a),
+            "select-all" => {
+                let mut s = self.state.borrow_mut();
+                s.tool = "select".into();
+                s.selection = Some(Selection {
+                    area: full(&s.doc),
+                    path: None,
+                });
+            }
+            "deselect" => {
+                let mut s = self.state.borrow_mut();
+                s.selection = None;
+                s.polygon.clear();
+                s.drag = None;
+            }
+            "delete" => {
+                let sel = self.state.borrow().selection.clone();
+                if let Some(sel) = sel {
+                    self.change_doc(|d| edit::clear_selection(d, sel.area, sel.path.as_deref()));
+                }
+            }
+            "clear-canvas" => self.change_doc(|d| d.clear_rect(full(d))),
+            "crop" => {
+                let sel = self.state.borrow_mut().selection.take();
+                if let Some(s) = sel {
+                    self.change_doc(|d| d.crop(s.area));
+                }
+            }
+            "invert" => {
+                let sel = self.state.borrow().selection.clone();
+                self.change_doc(|d| match sel {
+                    Some(s) => edit::invert_selection(d, s.area, s.path.as_deref()),
+                    None => edit::invert(d, None),
+                });
+            }
+            "rotate-right" | "rotate-left" | "flip-horizontal" | "flip-vertical" => {
+                self.state.borrow_mut().selection = None;
+                self.change_doc(|d| match a {
+                    "rotate-right" => d.rotate(1),
+                    "rotate-left" => d.rotate(-1),
+                    "flip-horizontal" => d.flip(true),
+                    _ => d.flip(false),
+                });
+            }
+            "swap-colors" => {
+                let mut s = self.state.borrow_mut();
+                let old = s.primary;
+                s.primary = s.secondary;
+                s.secondary = old;
+            }
+            "selection-transparent" => {
+                let mut s = self.state.borrow_mut();
+                s.transparent_selection = !s.transparent_selection;
+            }
+            "grid" => {
+                let mut s = self.state.borrow_mut();
+                s.grid = !s.grid;
+            }
+            "rulers" => {
+                let mut s = self.state.borrow_mut();
+                s.rulers = !s.rulers;
+            }
+            "layers" => self
+                .ui()
+                .layer_panel
+                .set_visible(!self.ui().layer_panel.is_visible()),
+            "layer-add" => self.change_doc(Document::add_layer),
+            "layer-delete" => self.change_doc(Document::remove_layer),
+            "layer-up" => self.change_doc(|d| d.move_layer(1)),
+            "layer-down" => self.change_doc(|d| d.move_layer(-1)),
+            "layer-duplicate" => self.change_doc(Document::duplicate_layer),
+            "layer-merge" => self.change_doc(Document::merge_down),
+            "background" => self.change_doc(workflow::toggle_background),
+            "remove-background" => {
+                let t = self.ui().tolerance.value() as u8;
+                self.change_doc(|d| edit::remove_background(d, t.max(24)));
+            }
+            "zoom-in" => self.zoom_step(true),
+            "zoom-out" => self.zoom_step(false),
+            "zoom-100" => self.ui().zoom.set_value(100.0),
+            "zoom-fit" => {
+                let doc = self.state.borrow();
+                let u = self.ui();
+                let z = ((f64::from(u.scroller.width()) - PAD * 2.0) / f64::from(doc.doc.width))
+                    .min((f64::from(u.scroller.height()) - PAD * 2.0) / f64::from(doc.doc.height));
+                drop(doc);
+                u.zoom.set_value((z * 100.0).clamp(10.0, 1600.0).floor());
+            }
+            "view-fullscreen" => {
+                let w = &self.ui().window;
+                if w.is_fullscreen() {
+                    w.unfullscreen();
+                } else {
+                    w.fullscreen();
+                }
+            }
+            "commit-polygon" => self.commit_polygon(),
+            tool if brush(tool).is_some()
+                || shape(tool).is_some()
+                || [
+                    "select",
+                    "select-free",
+                    "fill",
+                    "picker",
+                    "text",
+                    "zoom-tool",
+                    "polygon",
+                ]
+                .contains(&tool) =>
+            {
+                let mut s = self.state.borrow_mut();
+                s.tool = tool.to_owned();
+                s.polygon.clear();
+                s.drag = None;
+                if !matches!(tool, "select" | "select-free") {
+                    s.selection = None;
+                }
+            }
+            _ => return,
+        }
+        self.refresh();
+    }
+    fn commit_polygon(self: &Rc<Self>) {
+        let (vertices, edge, fill, size) = {
+            let mut s = self.state.borrow_mut();
+            let (f, b) = s.active_colors(false, self.ui().opacity.value() / 100.0);
+            (
+                std::mem::take(&mut s.polygon),
+                s.outline.then_some(f),
+                s.shape_fill.then_some(b),
+                self.ui().size.value() as u32,
+            )
+        };
+        if vertices.len() >= 2 {
+            self.change_doc(|d| d.polygon(&vertices, size, edge, fill));
+        }
+    }
+    fn begin(self: &Rc<Self>, x: f64, y: f64, secondary: bool, mods: gdk::ModifierType) {
+        let mut s = self.state.borrow_mut();
+        let p = doc_point(&s, x, y);
+        if let Some(area) = s.floating.as_ref().map(|f| f.area) {
+            if !secondary && contains(area, p) {
+                s.drag = Some(Drag::Position {
+                    start: p,
+                    original: area,
+                });
+                return;
+            }
+            drop(s);
+            self.finish_paste();
+            s = self.state.borrow_mut();
+        }
+        let tool = s.tool.clone();
+        let size = self.ui().size.value() as u32;
+        let (color, _) = s.active_colors(secondary, self.ui().opacity.value() / 100.);
+        if let Some((horizontal, vertical)) = resize_handle(&s, x, y).filter(|_| !secondary) {
+            let end = (s.doc.width as i32, s.doc.height as i32);
+            s.drag = Some(Drag::Canvas {
+                horizontal,
+                vertical,
+                end,
+            });
+            drop(s);
+            self.refresh();
+            return;
+        }
+        let in_doc = inside(&s.doc, p);
+        match tool.as_str() {
+            "zoom-tool" if in_doc => {
+                drop(s);
+                self.zoom_step(!secondary);
+                return;
+            }
+            "fill" if in_doc => {
+                s.doc.checkpoint();
+                let tol = self.ui().tolerance.value() as u8;
+                if tol == 0 {
+                    s.doc.fill(p.0, p.1, color);
+                } else {
+                    s.doc.fill_tolerance(p.0, p.1, color, tol);
+                }
+                s.changed();
+            }
+            "picker" if in_doc => {
+                let c = s.doc.pixel(p.0, p.1);
+                if secondary {
+                    s.secondary = c
+                } else {
+                    s.primary = c
+                };
+            }
+            "text" if in_doc => {
+                drop(s);
+                self.text_dialog(p);
+                return;
+            }
+            "polygon" if in_doc => {
+                if secondary
+                    || s.polygon
+                        .last()
+                        .is_some_and(|last| (last.0 - p.0).abs() <= 2 && (last.1 - p.1).abs() <= 2)
+                {
+                    drop(s);
+                    self.commit_polygon();
+                    return;
+                }
+                s.polygon.push(p);
+            }
+            "select" | "select-free" if !secondary => {
+                let src = s
+                    .selection
+                    .as_ref()
+                    .filter(|sel| {
+                        contains(sel.area, p)
+                            && sel
+                                .path
+                                .as_ref()
+                                .is_none_or(|v| edit::polygon_contains(v, p))
+                    })
+                    .cloned();
+                s.drag = if let Some(source) = src {
+                    Some(Drag::Move {
+                        source,
+                        start: p,
+                        end: p,
+                        copy: mods.contains(gdk::ModifierType::CONTROL_MASK),
+                    })
+                } else if in_doc {
+                    s.selection = None;
+                    Some(Drag::Select {
+                        start: p,
+                        end: p,
+                        free: (tool == "select-free").then_some(vec![p]),
+                    })
+                } else {
+                    s.selection = None;
+                    None
+                };
+            }
+            _ => {
+                if let Some(brush) = brush(&tool).filter(|_| in_doc || near_doc(&s, p)) {
+                    let color = if matches!(brush, Brush::Eraser) {
+                        [
+                            0,
+                            0,
+                            0,
+                            (self.ui().opacity.value() * 255.0 / 100.0).round() as u8,
+                        ]
+                    } else {
+                        color
+                    };
+                    s.doc.checkpoint();
+                    s.doc.stroke(brush, p, p, size, color);
+                    s.changed();
+                    s.drag = Some(Drag::Stroke {
+                        point: p,
+                        brush,
+                        color,
+                    });
+                } else if let Some(kind) = shape(&tool).filter(|_| in_doc) {
+                    s.drag = Some(Drag::Shape {
+                        from: p,
+                        to: p,
+                        kind,
+                        secondary,
+                    });
+                }
+            }
+        }
+        drop(s);
+        self.refresh();
+    }
+    fn drag_to(self: &Rc<Self>, x: f64, y: f64, mods: gdk::ModifierType) {
+        let mut s = self.state.borrow_mut();
+        let p = doc_point(&s, x, y);
+        let Some(mut drag) = s.drag.take() else {
+            return;
+        };
+        let sw = self.ui().size.value() as u32;
+        let lock = mods.contains(gdk::ModifierType::SHIFT_MASK);
+        match &mut drag {
+            Drag::Stroke {
+                point,
+                brush,
+                color,
+            } if *point != p => {
+                s.doc.stroke(*brush, *point, p, sw, *color);
+                *point = p;
+                s.changed();
+            }
+            Drag::Shape { from, to, kind, .. } => {
+                *to = if lock {
+                    constrain(*from, p, matches!(kind, Shape::Line))
+                } else {
+                    p
+                }
+            }
+            Drag::Select { start, end, free } => {
+                let p = clip_point(&s.doc, p);
+                *end = if lock && free.is_none() {
+                    clip_point(&s.doc, constrain(*start, p, false))
+                } else {
+                    p
+                };
+                if let Some(v) = free
+                    && v.last() != Some(&p)
+                    && v.len() < 16384
+                {
+                    v.push(p);
+                }
+            }
+            Drag::Move { end, .. } => *end = p,
+            Drag::Position { start, original } => {
+                if let Some(f) = &mut s.floating {
+                    f.area.x = original.x + p.0 - start.0;
+                    f.area.y = original.y + p.1 - start.1;
+                }
+                s.selection = s.floating.as_ref().map(|f| Selection {
+                    area: f.area,
+                    path: None,
+                });
+            }
+            Drag::Canvas { end, .. } => {
+                *end = (
+                    p.0.clamp(1, engine::MAX_SIDE as i32),
+                    p.1.clamp(1, engine::MAX_SIDE as i32),
+                )
+            }
+            _ => {}
+        }
+        s.drag = Some(drag);
+        drop(s);
+        self.ui().canvas.queue_draw();
+    }
+    fn finish(self: &Rc<Self>, x: f64, y: f64, mods: gdk::ModifierType) {
+        self.drag_to(x, y, mods);
+        let mut s = self.state.borrow_mut();
+        match s.drag.take() {
+            Some(Drag::Shape {
+                from,
+                to,
+                kind,
+                secondary,
+            }) => {
+                let size = self.ui().size.value() as u32;
+                let (front, back) = s.active_colors(secondary, self.ui().opacity.value() / 100.);
+                let edge =
+                    (s.outline || matches!(kind, Shape::Line | Shape::Curve)).then_some(front);
+                let fill = s.shape_fill.then_some(back);
+                if edge.is_some() || fill.is_some() {
+                    s.doc.checkpoint();
+                    s.doc.shape(kind, from, to, size, edge, fill);
+                    s.changed();
+                }
+            }
+            Some(Drag::Select { start, end, free }) => {
+                s.selection = if let Some(v) = free.filter(|p| p.len() >= 3) {
+                    let min_x = v.iter().map(|p| p.0).min().unwrap_or(start.0);
+                    let max_x = v.iter().map(|p| p.0).max().unwrap_or(end.0);
+                    let min_y = v.iter().map(|p| p.1).min().unwrap_or(start.1);
+                    let max_y = v.iter().map(|p| p.1).max().unwrap_or(end.1);
+                    Some(Selection {
+                        area: rect((min_x, min_y), (max_x, max_y)),
+                        path: Some(v),
+                    })
+                } else if start != end {
+                    Some(Selection {
+                        area: rect(start, end),
+                        path: None,
+                    })
+                } else {
+                    None
+                };
+            }
+            Some(Drag::Move {
+                source,
+                start,
+                end,
+                copy,
+            }) if end != start => {
+                let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+                let mut dst = source.area;
+                dst.x += dx;
+                dst.y += dy;
+                let key = s.transparent_selection.then_some(s.secondary);
+                s.doc.checkpoint();
+                edit::transfer_selection(
+                    &mut s.doc,
+                    source.area,
+                    (dst.x, dst.y),
+                    source.path.as_deref(),
+                    copy,
+                    key,
+                );
+                s.selection = Some(Selection {
+                    area: dst,
+                    path: source.path.map(|mut ps| {
+                        for p in &mut ps {
+                            p.0 += dx;
+                            p.1 += dy;
+                        }
+                        ps
+                    }),
+                });
+                s.changed();
+            }
+            Some(Drag::Canvas {
+                horizontal,
+                vertical,
+                end,
+            }) => {
+                let w = if horizontal {
+                    end.0 as u32
+                } else {
+                    s.doc.width
+                };
+                let h = if vertical { end.1 as u32 } else { s.doc.height };
+                let valid = Document::valid_size(w, h)
+                    && (u64::from(w) * u64::from(h) * s.doc.layers.len() as u64)
+                        <= 64 * 1024 * 1024;
+                if valid && (w != s.doc.width || h != s.doc.height) {
+                    s.doc.checkpoint();
+                    s.doc.resize_canvas(w, h);
+                    s.selection = None;
+                    s.changed();
+                }
+            }
+            _ => {}
+        }
+        drop(s);
+        self.refresh();
+    }
+    fn paint(&self, c: &cairo::Context, w: i32, h: i32) {
+        let mut s = self.state.borrow_mut();
+        let z = s.zoom;
+        let dw = f64::from(s.doc.width);
+        let dh = f64::from(s.doc.height);
+        let dark = self.ui().window.has_css_class("rpaint-dark");
+        color(
+            c,
+            if dark {
+                [36, 37, 42, 255]
+            } else {
+                [230, 231, 236, 255]
+            },
+        );
+        let _ = c.paint();
+        if s.cache.is_none() {
+            s.cache = surface(s.doc.width, s.doc.height, &s.doc.flatten());
+        }
+        let _ = c.save();
+        c.translate(PAD, PAD);
+        c.set_source_rgba(0., 0., 0., 0.17);
+        c.rectangle(3., 3., dw * z, dh * z);
+        let _ = c.fill();
+        let _ = c.save();
+        c.rectangle(0., 0., dw * z, dh * z);
+        c.clip();
+        // Pattern in screen pixels so transparency is legible at every magnification.
+        checker(c, dark);
+        if let Some(surf) = &s.cache {
+            let _ = c.save();
+            c.scale(z, z);
+            let _ = c.set_source_surface(surf, 0., 0.);
+            c.source().set_filter(cairo::Filter::Nearest);
+            let _ = c.paint();
+            let _ = c.restore();
+        }
+        if s.grid && z >= 4.0 {
+            let (left, top, right, bottom) = c.clip_extents().unwrap_or((0., 0., dw * z, dh * z));
+            c.set_source_rgba(0.1, 0.12, 0.15, 0.25);
+            c.set_line_width(1.);
+            for i in ((left / z) as u32)..=((right / z) as u32).min(s.doc.width) {
+                let x = f64::from(i) * z + 0.5;
+                c.move_to(x, top);
+                c.line_to(x, bottom);
+            }
+            for i in ((top / z) as u32)..=((bottom / z) as u32).min(s.doc.height) {
+                let y = f64::from(i) * z + 0.5;
+                c.move_to(left, y);
+                c.line_to(right, y);
+            }
+            let _ = c.stroke();
+        }
+        match &s.drag {
+            Some(Drag::Shape {
+                from,
+                to,
+                kind,
+                secondary,
+                ..
+            }) => {
+                let (front, back) = s.active_colors(*secondary, self.ui().opacity.value() / 100.);
+                let _ = c.save();
+                c.scale(z, z);
+                let f = (s.outline || matches!(kind, Shape::Line | Shape::Curve)).then_some(front);
+                shape_preview(
+                    c,
+                    *kind,
+                    *from,
+                    *to,
+                    self.ui().size.value(),
+                    f,
+                    s.shape_fill.then_some(back),
+                );
+                let _ = c.restore();
+            }
+            Some(Drag::Select { start, end, free }) => {
+                if let Some(points) = free {
+                    dash_path(c, points, z, 0, 0, false)
+                } else {
+                    dash_rect(c, rect(*start, *end), z);
+                }
+            }
+            Some(Drag::Move {
+                source,
+                start,
+                end,
+                copy,
+            }) => {
+                let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+                if let Some(surf) = surface(
+                    source.area.w,
+                    source.area.h,
+                    &selection_pixels(&s, source, false),
+                ) {
+                    if !*copy {
+                        let _ = c.save();
+                        if let Some(poly) = &source.path {
+                            trace(c, poly, z, 0, 0, true)
+                        } else {
+                            c.rectangle(
+                                f64::from(source.area.x) * z,
+                                f64::from(source.area.y) * z,
+                                f64::from(source.area.w) * z,
+                                f64::from(source.area.h) * z,
+                            );
+                        }
+                        c.clip();
+                        checker(c, dark);
+                        let _ = c.restore();
+                    }
+                    let _ = c.save();
+                    c.scale(z, z);
+                    let _ = c.set_source_surface(
+                        &surf,
+                        f64::from(source.area.x + dx),
+                        f64::from(source.area.y + dy),
+                    );
+                    c.source().set_filter(cairo::Filter::Nearest);
+                    let _ = c.paint();
+                    let _ = c.restore();
+                }
+                if let Some(poly) = &source.path {
+                    dash_path(c, poly, z, dx, dy, true)
+                } else {
+                    let mut area = source.area;
+                    area.x += dx;
+                    area.y += dy;
+                    dash_rect(c, area, z);
+                }
+            }
+            _ => {
+                if let Some(sel) = s.selection.as_ref().filter(|_| s.floating.is_none()) {
+                    if let Some(points) = &sel.path {
+                        dash_path(c, points, z, 0, 0, true)
+                    } else {
+                        dash_rect(c, sel.area, z);
+                    }
+                }
+            }
+        }
+        if !s.polygon.is_empty() {
+            let mut p = s.polygon.clone();
+            if let Some(pos) = s.cursor {
+                p.push(pos);
+            }
+            dash_path(c, &p, z, 0, 0, false);
+        }
+        if let Some(f) = &s.floating {
+            if let Some(surf) = &f.preview {
+                let _ = c.save();
+                c.scale(z, z);
+                let _ = c.set_source_surface(surf, f64::from(f.area.x), f64::from(f.area.y));
+                c.source().set_filter(cairo::Filter::Nearest);
+                let _ = c.paint();
+                let _ = c.restore();
+            }
+            dash_rect(c, f.area, z);
+        }
+        let _ = c.restore();
+        c.set_source_rgba(0.34, 0.37, 0.44, 0.4);
+        c.set_line_width(1.);
+        c.rectangle(-0.5, -0.5, dw * z + 1., dh * z + 1.);
+        let _ = c.stroke();
+        for (x, y) in handles(dw * z, dh * z) {
+            c.rectangle(x - 3., y - 3., 6., 6.);
+            color(c, WHITE);
+            let _ = c.fill_preserve();
+            color(c, [110, 114, 128, 255]);
+            let _ = c.stroke();
+        }
+        if let Some(Drag::Canvas {
+            horizontal,
+            vertical,
+            end,
+        }) = s.drag
+        {
+            let w = if horizontal { f64::from(end.0) } else { dw };
+            let h = if vertical { f64::from(end.1) } else { dh };
+            dash_rect(
+                c,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: w as u32,
+                    h: h as u32,
+                },
+                z,
+            );
+        }
+        if s.rulers {
+            rulers(c, z, w, h, dark);
+        }
+        let _ = c.restore();
+    }
+}
+fn selection_pixels(s: &State, sel: &Selection, visible: bool) -> Vec<u8> {
+    let area = sel.area;
+    let mut px = s.doc.copy_rect(area);
+    if visible {
+        let rgba = s.doc.flatten();
+        for y in 0..area.h {
+            for x in 0..area.w {
+                let sx = i64::from(area.x) + i64::from(x);
+                let sy = i64::from(area.y) + i64::from(y);
+                let at = ((y as usize * area.w as usize) + x as usize) * 4;
+                if let Some(dst) = px.get_mut(at..at + 4) {
+                    if sx >= 0
+                        && sy >= 0
+                        && sx < i64::from(s.doc.width)
+                        && sy < i64::from(s.doc.height)
+                    {
+                        let start = (sy as usize * s.doc.width as usize + sx as usize) * 4;
+                        dst.copy_from_slice(&rgba[start..start + 4]);
+                    } else {
+                        dst.fill(0);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ps) = &sel.path {
+        edit::mask_pixels(area, &mut px, ps);
+    }
+    if s.transparent_selection {
+        for p in px.as_chunks_mut::<4>().0 {
+            if p[0..3] == s.secondary[0..3] {
+                p.fill(0);
+            }
+        }
+    }
+    px
+}
+fn rect(a: Point, b: Point) -> Rect {
+    Rect {
+        x: a.0.min(b.0),
+        y: a.1.min(b.1),
+        w: a.0.abs_diff(b.0) + 1,
+        h: a.1.abs_diff(b.1) + 1,
+    }
+}
+fn full(d: &Document) -> Rect {
+    Rect {
+        x: 0,
+        y: 0,
+        w: d.width,
+        h: d.height,
+    }
+}
+fn contains(r: Rect, p: Point) -> bool {
+    p.0 >= r.x
+        && p.1 >= r.y
+        && i64::from(p.0) < i64::from(r.x) + i64::from(r.w)
+        && i64::from(p.1) < i64::from(r.y) + i64::from(r.h)
+}
+fn inside(d: &Document, p: Point) -> bool {
+    contains(full(d), p)
+}
+fn near_doc(s: &State, p: Point) -> bool {
+    p.0 >= -8 && p.1 >= -8 && p.0 <= s.doc.width as i32 + 8 && p.1 <= s.doc.height as i32 + 8
+}
+fn clip_point(d: &Document, p: Point) -> Point {
+    (
+        p.0.clamp(0, d.width as i32 - 1),
+        p.1.clamp(0, d.height as i32 - 1),
+    )
+}
+fn doc_point(s: &State, x: f64, y: f64) -> Point {
+    (
+        ((x - PAD) / s.zoom).floor().clamp(-32768., 32768.) as i32,
+        ((y - PAD) / s.zoom).floor().clamp(-32768., 32768.) as i32,
+    )
+}
+fn constrain(a: Point, b: Point, line: bool) -> Point {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let x = dx.abs();
+    let y = dy.abs();
+    if line && x > 2 * y {
+        return (b.0, a.1);
+    }
+    if line && y > 2 * x {
+        return (a.0, b.1);
+    }
+    let n = x.max(y);
+    (
+        a.0 + if dx < 0 { -n } else { n },
+        a.1 + if dy < 0 { -n } else { n },
+    )
+}
+fn handles(w: f64, h: f64) -> [(f64, f64); 3] {
+    [(w, h / 2.), (w / 2., h), (w, h)]
+}
+fn resize_handle(s: &State, x: f64, y: f64) -> Option<(bool, bool)> {
+    let (x, y) = (x - PAD, y - PAD);
+    let points = handles(
+        f64::from(s.doc.width) * s.zoom,
+        f64::from(s.doc.height) * s.zoom,
+    );
+    points
+        .iter()
+        .position(|&(a, b)| (x - a).abs() < 4.5 && (y - b).abs() < 4.5)
+        .map(|p| (p != 1, p != 0))
+}
+fn parse_color(hex: &str) -> Option<Color> {
+    let s = hex.strip_prefix('#')?;
+    if !matches!(s.len(), 6 | 8) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    };
+    let n = u32::from_str_radix(s, 16).ok()?;
+    if s.len() == 8 {
+        return Some(n.to_be_bytes());
+    }
+    Some([(n >> 16) as u8, (n >> 8) as u8, n as u8, 255])
+}
+fn brush(t: &str) -> Option<Brush> {
+    Some(match t {
+        "pencil" => Brush::Pencil,
+        "brush" => Brush::Brush,
+        "oil" => Brush::Oil,
+        "calligraphy" => Brush::Calligraphy,
+        "watercolor" => Brush::Watercolor,
+        "crayon" => Brush::Crayon,
+        "marker" => Brush::Marker,
+        "eraser" => Brush::Eraser,
+        "airbrush" => Brush::Airbrush,
+        _ => return None,
+    })
+}
+fn shape(t: &str) -> Option<Shape> {
+    Some(match t {
+        "line" => Shape::Line,
+        "curve" => Shape::Curve,
+        "rectangle" => Shape::Rectangle,
+        "rounded-rectangle" => Shape::RoundedRectangle,
+        "ellipse" => Shape::Ellipse,
+        "triangle" => Shape::Triangle,
+        "right-triangle" => Shape::RightTriangle,
+        "diamond" => Shape::Diamond,
+        "pentagon" => Shape::Pentagon,
+        "hexagon" => Shape::Hexagon,
+        "arrow-left" => Shape::ArrowLeft,
+        "arrow-right" => Shape::ArrowRight,
+        "arrow-up" => Shape::ArrowUp,
+        "arrow-down" => Shape::ArrowDown,
+        "star" => Shape::Star,
+        "heart" => Shape::Heart,
+        "lightning" => Shape::Lightning,
+        "speech-bubble" => Shape::SpeechBubble,
+        _ => return None,
+    })
+}
+fn color(c: &cairo::Context, p: Color) {
+    c.set_source_rgba(
+        f64::from(p[0]) / 255.,
+        f64::from(p[1]) / 255.,
+        f64::from(p[2]) / 255.,
+        f64::from(p[3]) / 255.,
+    );
+}
+fn surface(w: u32, h: u32, rgba: &[u8]) -> Option<cairo::ImageSurface> {
+    let bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if rgba.len() != bytes || w == 0 || h == 0 {
+        return None;
+    }
+    let mut dst = vec![0; bytes];
+    for (p, d) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = u32::from(p[3]);
+        let premul = |x: u8| (u32::from(x) * a + 127) / 255;
+        let value = (a << 24) | (premul(p[0]) << 16) | (premul(p[1]) << 8) | premul(p[2]);
+        d.copy_from_slice(&value.to_ne_bytes());
+    }
+    cairo::ImageSurface::create_for_data(
+        dst,
+        cairo::Format::ARgb32,
+        w as i32,
+        h as i32,
+        w as i32 * 4,
+    )
+    .ok()
+}
+fn checker(c: &cairo::Context, dark: bool) {
+    // Repeating tile avoids iterating a huge canvas in zoomed/out-of-view regions.
+    if let Ok(tile) = cairo::ImageSurface::create(cairo::Format::Rgb24, 20, 20) {
+        if let Ok(t) = cairo::Context::new(&tile) {
+            color(&t, if dark { [62, 64, 70, 255] } else { WHITE });
+            let _ = t.paint();
+            color(
+                &t,
+                if dark {
+                    [80, 82, 89, 255]
+                } else {
+                    [217, 220, 226, 255]
+                },
+            );
+            t.rectangle(0., 0., 10., 10.);
+            t.rectangle(10., 10., 10., 10.);
+            let _ = t.fill();
+        }
+        let pattern = cairo::SurfacePattern::create(&tile);
+        pattern.set_extend(cairo::Extend::Repeat);
+        let _ = c.set_source(pattern);
+        let _ = c.paint();
+    }
+}
+fn trace(c: &cairo::Context, points: &[Point], z: f64, dx: i32, dy: i32, close: bool) {
+    for (i, &(x, y)) in points.iter().enumerate() {
+        let (x, y) = (f64::from(x + dx) * z + 0.5, f64::from(y + dy) * z + 0.5);
+        if i == 0 {
+            c.move_to(x, y)
+        } else {
+            c.line_to(x, y)
+        }
+    }
+    if close {
+        c.close_path();
+    }
+}
+fn dashed(c: &cairo::Context) {
+    let _ = c.save();
+    c.set_line_width(1.);
+    color(c, WHITE);
+    let _ = c.stroke_preserve();
+    c.set_dash(&[4., 4.], 0.);
+    color(c, [9, 38, 86, 255]);
+    let _ = c.stroke();
+    let _ = c.restore();
+}
+fn dash_rect(c: &cairo::Context, r: Rect, z: f64) {
+    c.rectangle(
+        f64::from(r.x) * z + 0.5,
+        f64::from(r.y) * z + 0.5,
+        f64::from(r.w) * z,
+        f64::from(r.h) * z,
+    );
+    dashed(c);
+}
+fn dash_path(c: &cairo::Context, ps: &[Point], z: f64, dx: i32, dy: i32, close: bool) {
+    trace(c, ps, z, dx, dy, close);
+    dashed(c);
+}
+fn rulers(c: &cairo::Context, z: f64, w: i32, h: i32, dark: bool) {
+    color(
+        c,
+        if dark {
+            [50, 52, 58, 255]
+        } else {
+            [245, 246, 250, 255]
+        },
+    );
+    c.rectangle(-PAD, -PAD, f64::from(w), 16.);
+    c.rectangle(-PAD, -PAD, 16., f64::from(h));
+    let _ = c.fill();
+    color(
+        c,
+        if dark {
+            [230, 232, 240, 255]
+        } else {
+            [66, 68, 76, 255]
+        },
+    );
+    c.set_font_size(8.);
+    c.set_line_width(1.);
+    let step = if z < 0.5 {
+        100
+    } else if z < 2.0 {
+        50
+    } else if z < 5.0 {
+        20
+    } else {
+        10
+    };
+    for i in (0..=((f64::from(w) / z) as i32).min(16384)).step_by(step) {
+        let t = f64::from(i) * z + 0.5;
+        c.move_to(t, -10.);
+        c.line_to(t, -4.);
+        let _ = c.stroke();
+        c.move_to(t + 2., -11.);
+        let _ = c.show_text(&i.to_string());
+    }
+    for i in (0..=((f64::from(h) / z) as i32).min(16384)).step_by(step) {
+        let t = f64::from(i) * z + 0.5;
+        c.move_to(-9., t);
+        c.line_to(-4., t);
+        let _ = c.stroke();
+    }
+}
+fn shape_preview(
+    c: &cairo::Context,
+    k: Shape,
+    a: Point,
+    b: Point,
+    stroke: f64,
+    edge: Option<Color>,
+    fill: Option<Color>,
+) {
+    let (ax, ay, bx, by) = (
+        f64::from(a.0),
+        f64::from(a.1),
+        f64::from(b.0),
+        f64::from(b.1),
+    );
+    let (x, y, w, h) = (
+        ax.min(bx),
+        ay.min(by),
+        (bx - ax).abs().max(1.),
+        (by - ay).abs().max(1.),
+    );
+    match k {
+        Shape::Line => {
+            c.move_to(ax, ay);
+            c.line_to(bx, by);
+        }
+        Shape::Curve => {
+            c.move_to(ax, ay);
+            c.curve_to(ax, by, bx, ay, bx, by);
+        }
+        Shape::Ellipse => {
+            let _ = c.save();
+            c.translate(x + w / 2., y + h / 2.);
+            c.scale(w / 2., h / 2.);
+            c.arc(0., 0., 1., 0., std::f64::consts::TAU);
+            let _ = c.restore();
+        }
+        Shape::Rectangle => c.rectangle(x, y, w, h),
+        Shape::RoundedRectangle => {
+            let r = (w.min(h) * 0.175).min(36.);
+            let hp = std::f64::consts::FRAC_PI_2;
+            for (cx, cy, i) in [
+                (x + w - r, y + r, -1.),
+                (x + w - r, y + h - r, 0.),
+                (x + r, y + h - r, 1.),
+                (x + r, y + r, 2.),
+            ] {
+                c.arc(cx, cy, r, i * hp, (i + 1.) * hp);
+            }
+            c.close_path();
+        }
+        _ => trace(c, &engine::shape_path(k, a, b), 1.0, 0, 0, true),
+    }
+    if !matches!(k, Shape::Line | Shape::Curve)
+        && let Some(p) = fill
+    {
+        color(c, p);
+        let _ = c.fill_preserve();
+    }
+    if let Some(p) = edge {
+        color(c, p);
+        c.set_line_width(stroke);
+        c.set_line_join(cairo::LineJoin::Round);
+        c.set_line_cap(cairo::LineCap::Round);
+        let _ = c.stroke();
+    } else {
+        c.new_path();
+    }
+}
+fn main() -> glib::ExitCode {
+    if std::env::args_os().nth(1).is_some_and(|s| s == "--version") {
+        println!("RPaint {}", env!("CARGO_PKG_VERSION"));
+        return glib::ExitCode::SUCCESS;
+    }
+    let app = gtk::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
+    let holder: Rc<RefCell<Option<Rc<Editor>>>> = Rc::new(RefCell::new(None));
+    let local = holder.clone();
+    app.connect_activate(move |app| {
+        let editor = local
+            .borrow_mut()
+            .get_or_insert_with(|| Editor::start(app))
+            .clone();
+        editor.ui().window.present();
+    });
+    let local = holder.clone();
+    app.connect_open(move |app, list, _| {
+        let editor = local
+            .borrow_mut()
+            .get_or_insert_with(|| Editor::start(app))
+            .clone();
+        editor.ui().window.present();
+        if let Some(p) = list.first().and_then(gio::File::path) {
+            editor.guard(Box::new(move |ed| ed.open_path(p)));
+        }
+    });
+    app.run()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rect_and_clip() {
+        let d = Document::new(12, 10);
+        let r = rect((8, 7), (3, 2));
+        assert_eq!((r.x, r.y, r.w, r.h), (3, 2, 6, 6));
+        assert!(contains(r, (8, 7)));
+        assert!(!contains(r, (9, 7)));
+        assert_eq!(clip_point(&d, (-1, 500)), (0, 9));
+    }
+    #[test]
+    fn color_parser() {
+        assert_eq!(parse_color("#fd02aB"), Some([253, 2, 171, 255]));
+        assert_eq!(parse_color("#абч"), None);
+    }
+    #[test]
+    fn coords_at_zoom() {
+        let s = State {
+            zoom: 2.,
+            ..State::default()
+        };
+        assert_eq!(doc_point(&s, 24., 27.), (2, 3));
+        assert_eq!(doc_point(&s, 16., 18.), (-2, -1));
+    }
+}

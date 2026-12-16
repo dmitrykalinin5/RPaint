@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=RPaint
+GenericName=Paint and Image Editor
+GenericName[ru]=Графический редактор
+Comment=Draw, annotate and edit images with brushes, shapes and layers
+Comment[ru]=Рисование и редактирование изображений с кистями, фигурами и слоями
+Exec=rpaint %f
+Icon=io.github.dmitrykalinin5.RPaint
+Terminal=false
+StartupNotify=true
+StartupWMClass=io.github.dmitrykalinin5.RPaint
+Categories=Graphics;2DGraphics;RasterGraphics;
+Keywords=Paint;Draw;Sketch;Photo;Image;Bitmap;
+Keywords[ru]=Рисование;Рисунок;Изображение;Кисти;Фото;Пейнт;
+MimeType=application/x-rpaint;image/png;image/jpeg;image/bmp;image/gif;image/tiff;image/webp;image/x-icon;image/vnd.microsoft.icon;image/x-portable-anymap;image/x-portable-bitmap;image/x-portable-graymap;image/x-portable-pixmap;

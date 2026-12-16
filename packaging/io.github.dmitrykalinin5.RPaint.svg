@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>RPaint</title>
+  <defs>
+    <linearGradient id="base" x1="20" y1="18" x2="95" y2="112" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#6bdeff"/><stop offset=".44" stop-color="#157cf5"/><stop offset="1" stop-color="#3541c5"/>
+    </linearGradient>
+    <linearGradient id="handle" x1="81" y1="26" x2="100" y2="40" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fc967d"/><stop offset=".53" stop-color="#f45b52"/><stop offset="1" stop-color="#bb2351"/>
+    </linearGradient>
+    <linearGradient id="metal" x1="54" y1="64" x2="76" y2="78" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#adc4df"/><stop offset=".3" stop-color="#fff"/><stop offset=".95" stop-color="#7e8cb6"/>
+    </linearGradient>
+    <linearGradient id="tip" x1="47" y1="75" x2="58" y2="101" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fffbd2"/><stop offset=".6" stop-color="#ffd574"/><stop offset="1" stop-color="#ff9957"/>
+    </linearGradient>
+    <path id="board" fill-rule="evenodd" d="M56 10C29 10 7 31 7 61s23 53 53 53c15 0 22-6 22-14 0-5-3-7-3-12 0-11 12-10 21-16 12-8 13-27-1-42C88 18 73 10 56 10Zm9 27a8 8 0 1 1-16 0 8 8 0 1 1 16 0Z"/>
+    <path id="end" d="M55 65C38 62 45 85 25 86c8 11 35 14 43-6Z"/>
+  </defs>
+  <use href="#board" fill="#263faf" transform="translate(0 5)"/>
+  <use href="#board" fill="url(#base)"/>
+  <g stroke="#fff" stroke-opacity=".55" stroke-width="1.5">
+    <circle cx="32" cy="38" r="9" fill="#f3f977"/>
+    <circle cx="23" cy="62" r="9" fill="#72fccb"/>
+    <circle cx="77" cy="27" r="9" fill="#fff5ed"/>
+  </g>
+  <path d="M29 91c19-3 11-27 31-23L97 29l8 13-32 40c-8 20-35 22-44 9Z" fill="#192099" opacity=".39"/>
+  <path d="M70 78 54 64 105 7c7-8 21 3 14 13Z" fill="#712459"/>
+  <path d="M68 74 54 63 105 7c6-7 19 1 13 9Z" fill="url(#handle)"/>
+  <path d="m66 55 42-45" stroke="#ffe0bf" stroke-linecap="round" stroke-width="3" opacity=".65"/>
+  <use href="#end" fill="#743256" transform="translate(0 3)"/>
+  <use href="#end" fill="url(#tip)"/>
+  <path d="M42 86c9-3 5-15 13-16" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" opacity=".8"/>
+  <path d="m51 65 15-17 18 15-15 20Z" fill="#424e8e"/>
+  <path d="m51 64 15-17 17 14-15 19Z" fill="url(#metal)"/>
+  <path d="m65 51 14 12" fill="none" stroke="#6984aa" stroke-linecap="round" stroke-width="1.5"/>
+</svg>

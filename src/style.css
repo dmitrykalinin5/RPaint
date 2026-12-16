@@ -1,0 +1,244 @@
+/* Scoped to our GTK window. No desktop theme, shell or user CSS changes. */
+.rpaint {
+    color: #202225;
+    background: #edf2f8;
+    font-family: "Segoe UI Variable", "Segoe UI", "Noto Sans", "DejaVu Sans", sans-serif;
+    font-size: 13px;
+}
+.rpaint.dark { color: #f3f5f8; background: #22252a; }
+.rpaint .rp-header {
+    min-height: 34px;
+    color: inherit;
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+    padding: 0 5px 0 10px;
+}
+.rpaint .rp-header label { font-size: 13px; font-weight: normal; }
+.rpaint .rp-header windowcontrols { border-spacing: 0; }
+.rpaint .rp-header windowcontrols button {
+    min-width: 39px;
+    min-height: 31px;
+    padding: 0;
+    margin: 0;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    color: inherit;
+}
+.rpaint .rp-header windowcontrols button image {
+    margin: 0; padding: 0; background: transparent; border: 0; box-shadow: none;
+}
+.rpaint .rp-header windowcontrols button:hover { background-color: alpha(currentColor,.08); }
+.rpaint .rp-header windowcontrols button.close:hover { background: #c42b1c; color: #ffffff; }
+.rpaint .rp-menus { padding: 0 10px 4px 9px; }
+.rpaint .rp-separator { background: alpha(currentColor,.14); min-width: 1px; min-height: 1px; }
+.rpaint .rp-menus .rp-separator, .rpaint .rp-bottom .rp-separator { margin: 6px 6px; }
+.rpaint .rp-strip > .rp-separator { margin: 5px 0; }
+.rpaint .rp-popup .rp-separator { margin: 4px 2px; }
+.rpaint .rp-command, .rpaint .rp-menubutton > button, .rpaint .rp-mini-menu > button,
+.rpaint .rp-side-menu > button, .rpaint .rp-style-menu > button {
+    min-width: 0;
+    min-height: 0;
+    background: transparent;
+    color: inherit;
+    margin: 0;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+    transition: background-color 75ms ease-out, border-color 75ms ease-out;
+}
+.rpaint .rp-command:disabled { opacity: .44; }
+.rpaint .rp-command:hover, .rpaint .rp-menubutton > button:hover,
+.rpaint .rp-mini-menu > button:hover, .rpaint .rp-side-menu > button:hover,
+.rpaint .rp-style-menu > button:hover { background-color: alpha(currentColor,.065); }
+.rpaint .rp-command:active, .rpaint .rp-menubutton > button:checked,
+.rpaint .rp-mini-menu > button:checked, .rpaint .rp-side-menu > button:checked,
+.rpaint .rp-style-menu > button:checked { background-color: alpha(currentColor,.12); }
+.rpaint .rp-command:focus-visible, .rpaint menubutton > button:focus-visible {
+    outline: 2px solid #1770b6; outline-offset: -2px;
+}
+.rpaint .rp-command.chosen {
+    background: #deedfc;
+    border-color: #87b9e8;
+    color: #104c7d;
+}
+.rpaint.dark .rp-command.chosen {
+    background: #214864;
+    border-color: #4185b5;
+    color: #c9e8ff;
+}
+.rpaint .rp-quick { min-width: 27px; min-height: 26px; }
+.rpaint .rp-menubutton > button { padding: 4px 10px; min-height: 20px; }
+.rpaint .rp-menubutton > button arrow { min-width: 0; min-height: 0; opacity: 0; margin: 0; }
+.rpaint popover > contents {
+    background: #fbfcfe;
+    color: #212329;
+    border: 1px solid #d5dae0;
+    border-radius: 9px;
+    padding: 5px;
+    box-shadow: 0 6px 22px alpha(black,.16);
+}
+.rpaint.dark popover > contents {
+    background: #2a2d32;
+    color: #f4f6fb;
+    border-color: #46484c;
+}
+.rpaint .rp-menuitem { padding: 5px 9px; min-height: 21px; }
+.rpaint .rp-accel { font-size: 12px; opacity: .72; }
+.rpaint .rp-ribbon {
+    background-color: #fafbfd;
+    color: #232529;
+    border-top: 1px solid #e3e7ed;
+    border-bottom: 1px solid #d5dbe2;
+}
+.rpaint.dark .rp-ribbon { background-color: #2e3034; color: #f1f3f6; border-color: #404247; }
+.rpaint .rp-strip { padding: 6px 6px 5px; }
+.rpaint .rp-group { padding: 0 10px; }
+.rpaint .rp-caption { font-size: 12px; opacity: .9; padding: 1px 0 0; }
+.rpaint .rp-tool { min-width: 29px; min-height: 29px; }
+.rpaint .rp-big { min-width: 39px; min-height: 39px; }
+.rpaint .rp-mini-menu > button { min-width: 39px; min-height: 17px; }
+.rpaint .rp-side-menu > button { min-width: 15px; min-height: 29px; }
+.rpaint .rp-shape { min-width: 20px; min-height: 20px; border-radius: 4px; }
+.rpaint .rp-style-menu > button { min-height: 20px; min-width: 30px; border-radius: 4px; }
+.rpaint .rp-shape-grid {
+    background: #ffffff;
+    border: 1px solid #e2e5e9;
+    border-radius: 5px;
+    padding: 1px 2px;
+}
+.rpaint.dark .rp-shape-grid { background: #27292c; border-color: #45494e; }
+.rpaint .rp-color-chip, .rpaint .rp-color-chip.chosen {
+    min-width: 29px;
+    min-height: 29px;
+    background: transparent;
+    border-radius: 100px;
+    border-width: 2px;
+    margin-right: 3px;
+}
+.rpaint .rp-color-chip.chosen { border-color: #0067c0; }
+.rpaint.dark .rp-color-chip.chosen { border-color: #68bff8; background: transparent; }
+.rpaint .rp-color-chip:hover { background-color: alpha(currentColor,.09); }
+.rpaint .rp-swatch { min-width: 20px; min-height: 20px; border-radius: 100px; }
+.rpaint .rp-swatch:hover { background-color: transparent; border-color: alpha(currentColor,.4); }
+.rpaint .rp-workspace { background: #e6e7ec; }
+.rpaint.dark .rp-workspace { background: #24252a; }
+.rpaint #rp-scroller, .rpaint #rp-scroller > viewport { background: transparent; }
+.rpaint .rp-paper { outline: 0; box-shadow: none; }
+.rpaint .rp-slider {
+    border: 1px solid alpha(black,.1);
+    border-radius: 9px;
+    box-shadow: 0 1px 3px alpha(black,.06);
+    background-color: #fcfcfd;
+    color: #25272c;
+    padding: 8px 1px 6px;
+    min-width: 41px;
+}
+.rpaint.dark .rp-slider {
+    border-color: #43464a;
+    background-color: #313337;
+    color: #f2f4f7;
+}
+.rpaint .rp-parameter { font-size: 11px; }
+.rpaint scale { padding: 11px; }
+.rpaint scale trough {
+    background: #acb1b8;
+    border: 0;
+    box-shadow: none;
+    border-radius: 100px;
+}
+.rpaint.dark scale trough { background: #858991; }
+.rpaint scale.horizontal trough { min-height: 4px; }
+.rpaint scale.vertical trough { min-width: 4px; }
+.rpaint scale highlight {
+    background: #0067c0;
+    border: 0;
+    border-radius: 100px;
+}
+.rpaint.dark scale highlight { background: #60cdff; }
+.rpaint scale slider {
+    background: #0067c0;
+    border: 4px solid #ffffff;
+    border-radius: 100px;
+    min-width: 10px;
+    min-height: 10px;
+    margin: -7px;
+    box-shadow: 0 0 0 1px alpha(black,.10), 0 1px 3px alpha(black,.16);
+}
+.rpaint.dark scale slider { background: #60cdff; border-color: #43474d; }
+.rpaint scale slider:hover { border-width: 3px; min-width: 12px; min-height: 12px; }
+.rpaint .rp-layer-dock {
+    padding: 8px;
+    border-left: 1px solid #d7dce2;
+    background: #f8fafc;
+}
+.rpaint.dark .rp-layer-dock { background: #2b2e33; border-color: #3b3e42; }
+.rpaint .rp-layer-title { font-weight: bold; font-size: 14px; }
+.rpaint .rp-layers { background: transparent; }
+.rpaint .rp-layers row {
+    background: transparent;
+    margin: 2px;
+    padding: 4px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+}
+.rpaint .rp-layers row:hover { background: alpha(currentColor,.06); }
+.rpaint .rp-layers row:selected { background: #e0efff; color: #172f49; border-color: #78ade0; }
+.rpaint.dark .rp-layers row:selected { background: #254860; color: #fafcff; border-color: #4b8cb9; }
+.rpaint .rp-background { font-size: 12px; padding: 6px; }
+.rpaint .rp-bottom {
+    background: #f6f7fa;
+    color: #37393e;
+    padding: 1px 12px;
+    border-top: 1px solid #d8dce2;
+    font-size: 12px;
+}
+.rpaint.dark .rp-bottom { color: #e6e8ed; background: #282b2f; border-color: #3a3d42; }
+.rpaint .rp-percent { padding: 2px; }
+
+
+.rpaint scale highlight { margin: 0; min-height: 0; min-width: 0; }
+.rpaint .rp-scroll-arrow { min-width: 20px; border-radius: 0; background-color: alpha(currentColor,.035); }
+.rpaint .rp-scroll-arrow:hover { background-color: alpha(currentColor,.09); }
+.rpaint .rp-compact .rp-group { padding: 0 3px; }
+.rpaint .rp-compact .rp-caption { font-size: 11px; }
+.rpaint .rp-compact .rp-tool { min-width: 21px; min-height: 27px; }
+.rpaint .rp-compact .rp-big { min-width: 31px; min-height: 35px; }
+.rpaint .rp-compact .rp-mini-menu > button { min-width: 31px; min-height: 17px; }
+.rpaint .rp-compact .rp-shape { min-width: 16px; }
+.rpaint .rp-compact .rp-swatch { min-width: 18px; }
+.rpaint .rp-compact .rp-color-chip { min-width: 25px; min-height: 25px; margin-right: 0; }
+.rpaint .rp-compact .rp-strip { padding-left: 1px; padding-right: 1px; }
+
+.rpaint .rp-gallery > button {
+    background: transparent; padding: 2px; min-width: 24px; min-height: 53px;
+    color: inherit; border: 1px solid transparent; border-radius: 5px;
+    box-shadow: none;
+}
+.rpaint .rp-gallery > button:hover { background: alpha(currentColor,.08); }
+.rpaint .rp-gallery.chosen > button { border-color: #5da6d9; background: alpha(#1689df,.15); }
+
+.rpaint .rpaint-layer-row button {
+    min-width: 22px;
+    min-height: 28px;
+    padding: 1px 3px;
+    margin: 0;
+    border-radius: 5px;
+}
+.rpaint .rpaint-layer-row button.suggested-action {
+    background: #e0efff;
+    color: #172f49;
+    border-color: #78ade0;
+    box-shadow: none;
+    text-shadow: none;
+}
+.rpaint.dark .rpaint-layer-row button.suggested-action {
+    background: #254860;
+    color: #fafcff;
+    border-color: #4b8cb9;
+}

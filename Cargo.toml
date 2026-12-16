@@ -1,0 +1,18 @@
+[package]
+name = "rpaint"
+version = "0.1.0"
+edition = "2024"
+description = "A native Linux raster editor inspired by Windows Paint"
+
+[dependencies]
+gtk = { package = "gtk4", version = "=0.10.3" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "tiff", "webp", "ico", "pnm"] }
+flate2 = "1"
+tiff = { version = "0.11", default-features = false }
+pangocairo = "0.21"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "symbols"

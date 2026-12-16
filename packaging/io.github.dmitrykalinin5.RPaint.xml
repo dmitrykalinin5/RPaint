@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-rpaint">
+    <comment>RPaint layered image</comment>
+    <comment xml:lang="ru">Многослойный рисунок RPaint</comment>
+    <generic-icon name="image-x-generic"/>
+    <glob pattern="*.rpaint"/>
+    <magic priority="80">
+      <match type="string" value="RPAINT\r\n" offset="0"/>
+    </magic>
+  </mime-type>
+</mime-info>
