@@ -5,6 +5,7 @@ mod edit;
 mod engine;
 mod files;
 mod polygon_tool;
+mod recovery;
 mod selection_geometry;
 mod shape_tool;
 mod ui;
@@ -156,6 +157,8 @@ impl State {
     }
 }
 struct Editor {
+    recovery: workflow::recovery_ui::RecoveryManager,
+    jpeg_quality: std::cell::Cell<u8>,
     zoom_anchor: std::cell::Cell<Option<canvas_input::ZoomAnchor>>,
     ui: OnceCell<ui::Ui>,
     state: RefCell<State>,
@@ -167,6 +170,8 @@ impl Editor {
     }
     fn start(app: &gtk::Application) -> Rc<Self> {
         let editor = Rc::new(Self {
+            recovery: workflow::recovery_ui::RecoveryManager::new(),
+            jpeg_quality: std::cell::Cell::new(files::SaveOptions::default().jpeg_quality),
             zoom_anchor: Default::default(),
             ui: OnceCell::new(),
             state: RefCell::new(State::default()),
@@ -183,6 +188,7 @@ impl Editor {
         );
         assert!(editor.ui.set(ui).is_ok());
         editor.wire();
+        editor.wire_recovery();
         editor.refresh();
         editor
     }
@@ -390,11 +396,15 @@ impl Editor {
             ed.commit_inline();
             ed.commit_drawing_draft();
             if !ed.state.borrow().dirty && ed.state.borrow().floating.is_none() {
+                ed.recovery_before_close();
                 return glib::Propagation::Proceed;
             }
             // The close request has already been handled. Only destroy this window
             // once the user discards changes or a requested save has succeeded.
-            ed.guard(Box::new(|ed| ed.ui().window.destroy()));
+            ed.guard(Box::new(|ed| {
+                ed.recovery_before_close();
+                ed.ui().window.destroy();
+            }));
             glib::Propagation::Stop
         });
     }
@@ -580,7 +590,7 @@ impl Editor {
         if self.file_dialog_active() {
             return;
         }
-        if a == "recent" {
+        if matches!(a, "recent" | "recover") {
             self.workflow(a);
             return;
         }
@@ -678,12 +688,14 @@ impl Editor {
                 ed.state
                     .borrow_mut()
                     .loaded(workflow::blank(900, 600), None);
+                ed.recovery_mark_clean();
                 ed.refresh();
             })),
             "open"
             | "save"
             | "save-as"
             | "save-project"
+            | "export"
             | "paste-from"
             | "print"
             | "resize"
@@ -1646,6 +1658,7 @@ fn main() -> glib::ExitCode {
             .get_or_insert_with(|| Editor::start(app))
             .clone();
         editor.ui().window.present();
+        editor.offer_recovery(false);
     });
     let local = holder.clone();
     app.connect_open(move |app, list, _| {
@@ -1657,6 +1670,7 @@ fn main() -> glib::ExitCode {
         if let Some(p) = list.first().and_then(gio::File::path) {
             editor.guard(Box::new(move |ed| ed.open_path(p)));
         }
+        editor.offer_recovery(false);
     });
     app.run()
 }

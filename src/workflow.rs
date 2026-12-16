@@ -1,13 +1,25 @@
+#[path = "export_dialog.rs"]
+mod export_dialog;
 #[path = "inline_text.rs"]
 pub(crate) mod inline_text;
 #[path = "recent.rs"]
 mod recent;
+#[path = "recovery_ui.rs"]
+pub(crate) mod recovery_ui;
 
 use super::*;
 use std::path::Path;
 
 pub(super) type Continuation = Box<dyn FnOnce(&Rc<Editor>)>;
 pub(super) const BACKGROUND: &str = "Фон · RPaint";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveIntent {
+    Current,
+    Choose,
+    Project,
+    Export,
+}
 
 // Keep the native chooser alive until its response, including when a portal
 // supplies the dialog. Only one file operation may own the editor at a time.
@@ -68,9 +80,11 @@ impl Editor {
         match a {
             "open" => self.guard(Box::new(|ed| ed.choose_open(false))),
             "recent" => self.recent_dialog(),
-            "save" => self.save_then(false, false, None),
-            "save-as" => self.save_then(true, false, None),
-            "save-project" => self.save_then(true, true, None),
+            "recover" => self.offer_recovery(true),
+            "save" => self.save_then(SaveIntent::Current, None),
+            "save-as" => self.save_then(SaveIntent::Choose, None),
+            "save-project" => self.save_then(SaveIntent::Project, None),
+            "export" => self.save_then(SaveIntent::Export, None),
             "paste-from" => self.choose_open(true),
             "print" => self.print_document(),
             "resize" => self.sizing("Масштаб и наклон", true),
@@ -170,7 +184,7 @@ impl Editor {
         ]);
         d.set_default_response(gtk::ResponseType::Accept);
         self.ask(d, move |ed, r| match r {
-            gtk::ResponseType::Accept => ed.save_then(false, false, Some(then)),
+            gtk::ResponseType::Accept => ed.save_then(SaveIntent::Current, Some(then)),
             gtk::ResponseType::Reject => then(ed),
             _ => {}
         });
@@ -192,16 +206,21 @@ impl Editor {
             Ok(doc) => {
                 recent::record(&path);
                 self.state.borrow_mut().loaded(doc, Some(path));
+                self.recovery_mark_clean();
                 self.refresh();
             }
             Err(err) => self.error("Не удалось открыть изображение", &err),
         }
     }
-    fn filters(chooser: &gtk::FileChooserNative, save: bool, preferred: &str) {
+    fn filters(chooser: &gtk::FileChooserNative, save: bool, preferred: &str, images_only: bool) {
         let all = gtk::FileFilter::new();
         all.set_name(Some("Поддерживаемые изображения и проекты"));
         let mut chosen = None;
         for (name, exts) in files::FORMATS {
+            if images_only && exts.contains(&"rpaint") {
+                continue;
+            }
+
             let f = gtk::FileFilter::new();
             f.set_name(Some(name));
             for ext in *exts {
@@ -238,7 +257,7 @@ impl Editor {
             Some("Открыть"),
             Some("Отмена"),
         );
-        Self::filters(&d, false, "");
+        Self::filters(&d, false, "", false);
         self.choose(d, move |ed, path, _| {
             if paste {
                 match files::open(&path) {
@@ -250,25 +269,25 @@ impl Editor {
             }
         });
     }
-    fn save_then(self: &Rc<Self>, always_dialog: bool, project: bool, then: Option<Continuation>) {
+    fn save_then(self: &Rc<Self>, intent: SaveIntent, then: Option<Continuation>) {
         let (current, layered) = {
             let s = self.state.borrow();
             (s.file.clone(), needs_project(&s.doc))
         };
-        let raster = |p: &Path| {
-            !p.extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case("rpaint"))
-        };
-        let safe_current = current.as_ref().filter(|p| !files::requires_copy(p));
-        if !always_dialog
-            && !project
-            && let Some(out) = safe_current.filter(|p| !layered || !raster(p))
+        let safe_current = current
+            .as_ref()
+            .filter(|path| !files::requires_copy(path) && files::export_profile(path).is_some());
+        if intent == SaveIntent::Current
+            && let Some(path) = safe_current.filter(|p| {
+                !layered || files::export_profile(p) == Some(files::ExportProfile::Project)
+            })
         {
-            self.write(out.clone(), then, false);
+            self.prepare_write(path.clone(), intent, then, false, false);
             return;
         }
-        let preferred = if project || layered {
+        let preferred = if intent == SaveIntent::Export {
+            "png"
+        } else if intent == SaveIntent::Project || layered {
             "rpaint"
         } else {
             safe_current
@@ -282,95 +301,153 @@ impl Editor {
             .unwrap_or("Без имени");
         let duplicate = current.is_some() && safe_current.is_none();
         let d = gtk::FileChooserNative::new(
-            Some(if preferred == "rpaint" {
+            Some(if intent == SaveIntent::Export {
+                "Экспортировать изображение"
+            } else if preferred == "rpaint" {
                 "Сохранить проект"
             } else {
                 "Сохранить как"
             }),
             Some(&self.ui().window),
             gtk::FileChooserAction::Save,
-            Some("Сохранить"),
+            Some(if intent == SaveIntent::Export {
+                "Выбрать файл"
+            } else {
+                "Сохранить"
+            }),
             Some("Отмена"),
         );
-        Self::filters(&d, true, preferred);
+        Self::filters(&d, true, preferred, intent == SaveIntent::Export);
         let default = preferred.to_ascii_lowercase();
-        let proposed = format!(
-            "{name}{}.{preferred}",
-            if duplicate { " — копия" } else { "" }
-        );
+        let suffix = if intent == SaveIntent::Export {
+            " — экспорт"
+        } else if duplicate {
+            " — копия"
+        } else {
+            ""
+        };
+        let proposed = format!("{name}{suffix}.{preferred}");
         d.set_current_name(&proposed);
-        self.choose(d, move |ed, mut out, filtername| {
-            let ext = filtername
-                .as_ref()
-                .and_then(|n| files::FORMATS.iter().find(|f| f.0 == n.as_str()))
-                .map(|t| t.1[0])
-                .unwrap_or(&default);
-            let unchanged = out.file_name().is_some_and(|n| n == std::ffi::OsStr::new(&proposed));
-            let portal = std::env::var_os("FLATPAK_ID").is_some() ||
-                out.starts_with(glib::user_runtime_dir().join("doc"));
-            let appended = out.extension().is_none() || unchanged && ext != default;
-            if appended {
-                if portal {
+        self.choose(d,move |ed,mut out,filtername|{
+            let ext=filtername.as_ref().and_then(|n|files::FORMATS.iter().find(|f| f.0==n.as_str())).map(|t|t.1[0]).unwrap_or(&default);
+            let unchanged=out.file_name().is_some_and(|n|n==std::ffi::OsStr::new(&proposed));
+            let portal=std::env::var_os("FLATPAK_ID").is_some()||out.starts_with(glib::user_runtime_dir().join("doc"));
+            let missing_extension=out.extension().is_none();
+            // The granted portal path is exact. A typed, supported extension
+            // always wins over a toolbar filter; the next dialog names it.
+            let appended=missing_extension||!portal&&unchanged&&ext!=default;
+            if appended{
+                if portal{
                     ed.error("Укажите расширение","В файловом диалоге введите полное имя с расширением выбранного формата.");
                     return;
                 }
                 out.set_extension(ext);
             }
-            if duplicate && current.as_ref().is_some_and(|p|same_path(p,&out)) {
+            if duplicate&&current.as_ref().is_some_and(|p|same_path(p,&out)){
                 ed.error("Исходник не перезаписан","Оригинал содержит данные, которые нельзя сохранить в текущем виде. Выберите другое имя для редактируемой копии.");
                 return;
             }
-            let flatten = layered && raster(&out);
-            let overwrite = appended && out.exists();
-            if !flatten && !overwrite {
-                ed.write(out, then, false);
-                return;
-            }
-            let discard_layers = flatten && then.is_some();
-            let detail = if discard_layers {
-                "Сохранятся только видимые слои в одном изображении. Изменения в слоях будут потеряны. Чтобы оставить их, отмените действие и сохраните проект .rpaint."
-            } else if flatten {
-                "Скрытые слои не попадут в экспорт. Для редактирования слоёв сохраните проект .rpaint."
-            } else {
-                "Файл с этим расширением уже существует."
-            };
-            let question = gtk::MessageDialog::builder()
-                .transient_for(&ed.ui().window)
-                .modal(true)
-                .message_type(gtk::MessageType::Warning)
-                .text(if overwrite {
-                    "Заменить существующий файл?"
-                } else {
-                    "Экспортировать без слоёв?"
-                })
-                .secondary_text(detail)
-                .build();
-            question.add_buttons(&[
-                ("Отмена", gtk::ResponseType::Cancel),
-                (if discard_layers { "Сохранить без слоёв" } else { "Сохранить" }, gtk::ResponseType::Accept),
-            ]);
-            question.set_default_response(gtk::ResponseType::Cancel);
-            ed.ask(question, move |ed, r| {
-                if r == gtk::ResponseType::Accept {
-                    ed.write(out, then, flatten);
-                }
-            });
+            let overwrite=appended&&out.exists();
+            ed.prepare_write(out,intent,then,overwrite,true);
         });
     }
-    fn write(self: &Rc<Self>, out: PathBuf, then: Option<Continuation>, export_only: bool) {
-        let result = files::save(&out, &self.state.borrow().doc);
+
+    fn prepare_write(
+        self: &Rc<Self>,
+        out: PathBuf,
+        intent: SaveIntent,
+        then: Option<Continuation>,
+        overwrite: bool,
+        via_chooser: bool,
+    ) {
+        let Some(profile) = files::export_profile(&out) else {
+            self.error(
+                "Формат не поддерживается",
+                "Выберите расширение из списка форматов сохранения.",
+            );
+            return;
+        };
+        if intent == SaveIntent::Export && profile == files::ExportProfile::Project {
+            self.error(
+                "Выберите формат картинки",
+                "Для редактируемого файла .rpaint используйте «Сохранить проект…».",
+            );
+            return;
+        }
+        let (flatten, loses_alpha) = {
+            let s = self.state.borrow();
+            (
+                profile != files::ExportProfile::Project && needs_project(&s.doc),
+                files::loses_transparency(&s.doc, profile),
+            )
+        };
+        let options = files::SaveOptions {
+            jpeg_quality: self.jpeg_quality.get(),
+        };
+        let export_only = intent == SaveIntent::Export || flatten;
+        let loses_color = out
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pgm") || ext.eq_ignore_ascii_case("pbm"));
+        if intent == SaveIntent::Export
+            || loses_color
+            || flatten
+            || overwrite
+            || loses_alpha
+            || via_chooser
+                && matches!(
+                    profile,
+                    files::ExportProfile::Jpeg | files::ExportProfile::Gif
+                )
+        {
+            let path = out.clone();
+            export_dialog::confirm(
+                self,
+                &out,
+                export_dialog::Request {
+                    profile,
+                    loses_alpha,
+                    flatten,
+                    discard: then.is_some(),
+                    overwrite,
+                    options,
+                },
+                move |ed, options| ed.write(path, then, export_only, profile, options),
+            );
+        } else {
+            self.write(out, then, export_only, profile, options);
+        }
+    }
+
+    fn write(
+        self: &Rc<Self>,
+        out: PathBuf,
+        then: Option<Continuation>,
+        export_only: bool,
+        profile: files::ExportProfile,
+        options: files::SaveOptions,
+    ) {
+        let result = if profile == files::ExportProfile::Jpeg {
+            files::save_with_options(&out, &self.state.borrow().doc, options)
+        } else {
+            files::save(&out, &self.state.borrow().doc)
+        };
         match result {
             Ok(()) => {
+                if profile == files::ExportProfile::Jpeg {
+                    self.jpeg_quality.set(options.jpeg_quality);
+                }
                 if !export_only {
                     recent::record(&out);
-                    let mut s = self.state.borrow_mut();
-                    s.file = Some(out);
-                    s.dirty = false;
+                    {
+                        let mut s = self.state.borrow_mut();
+                        s.file = Some(out);
+                        s.dirty = false;
+                    }
+                    self.recovery_mark_clean();
                 }
                 self.refresh();
                 if let Some(then) = then {
-                    // A destructive continuation after a flattened export is
-                    // only allowed by the explicit “Сохранить без слоёв” prompt.
                     then(self);
                 }
             }

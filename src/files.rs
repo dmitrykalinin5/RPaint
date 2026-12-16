@@ -31,7 +31,7 @@ pub const FORMATS: &[(&str, &[&str])] = &[
 const MAGIC: &[u8; 8] = b"RPAINT\r\n";
 const VERSION: u16 = 1;
 const MAX_NAME: usize = 4096;
-const MAX_FILE: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_FILE: u64 = 512 * 1024 * 1024;
 const MAX_DECODE: u64 = (MAX_PIXELS as u64) * 8;
 const BAD_PROJECT: &str = "Файл проекта RPaint повреждён или имеет неверную структуру.";
 const BAD_SIZE: &str = "Недопустимый размер изображения или слишком много слоёв.";
@@ -51,6 +51,75 @@ fn extension(path: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SaveOptions {
+    /// Valid range: 1..=100. Other formats ignore this field.
+    pub jpeg_quality: u8,
+}
+
+impl Default for SaveOptions {
+    fn default() -> Self {
+        Self { jpeg_quality: 95 }
+    }
+}
+
+/// What this writer actually does, rather than what a format might support.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportProfile {
+    Project,
+    PreserveAlpha,
+    Jpeg,
+    WhiteMatte,
+    Gif,
+}
+
+pub fn export_profile(path: &Path) -> Option<ExportProfile> {
+    match extension(path).as_str() {
+        "rpaint" => Some(ExportProfile::Project),
+        "png" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "pam" => {
+            Some(ExportProfile::PreserveAlpha)
+        }
+        "jpg" | "jpeg" | "jpe" | "jfif" => Some(ExportProfile::Jpeg),
+        "pnm" | "ppm" | "pgm" | "pbm" => Some(ExportProfile::WhiteMatte),
+        "gif" => Some(ExportProfile::Gif),
+        _ => None,
+    }
+}
+
+/// Check the visible composite, not individual layers. Match engine::over's
+/// integer rounding without allocating a second full-size RGBA bitmap.
+pub fn loses_transparency(doc: &Document, profile: ExportProfile) -> bool {
+    let binary = match profile {
+        ExportProfile::Project | ExportProfile::PreserveAlpha => return false,
+        ExportProfile::Jpeg | ExportProfile::WhiteMatte => false,
+        ExportProfile::Gif => true,
+    };
+    if validate_document(doc).is_err() {
+        return false;
+    }
+    let visible: Vec<_> = doc
+        .layers
+        .iter()
+        .filter(|layer| layer.visible)
+        .map(|layer| layer.pixels.as_chunks::<4>().0)
+        .collect();
+    let Some((bottom, above)) = visible.split_first() else {
+        // No visible layers: transparent black, already representable by GIF.
+        return !binary;
+    };
+    bottom.iter().enumerate().any(|(index, pixel)| {
+        let mut alpha = u32::from(pixel[3]);
+        for layer in above {
+            if alpha == 255 {
+                break;
+            }
+            let src = u32::from(layer[index][3]);
+            alpha = src + (alpha * (255 - src) + 127) / 255;
+        }
+        alpha != 255 && (!binary || alpha != 0)
+    })
 }
 
 /// Detect by file signature, not path or translated filename.
@@ -220,13 +289,25 @@ fn gif_has_more_frames(mut input: impl BufRead + Seek) -> Option<bool> {
 /// Save to a private sibling, finish encoding, flush and sync before a single
 /// atomic rename. Failure never truncates the previous image.
 pub fn save(path: &Path, doc: &Document) -> Result<(), String> {
-    let ext = extension(path);
-    if !FORMATS
-        .iter()
-        .any(|(_, group)| group.contains(&ext.as_str()))
-    {
-        return Err(BAD_FORMAT.into());
+    save_with_options(path, doc, SaveOptions::default())
+}
+
+pub fn save_with_options(path: &Path, doc: &Document, options: SaveOptions) -> Result<(), String> {
+    let profile = export_profile(path).ok_or(BAD_FORMAT)?;
+    if profile == ExportProfile::Jpeg && !(1..=100).contains(&options.jpeg_quality) {
+        return Err("Качество JPEG должно быть от 1 до 100.".into());
     }
+    atomic_write(path, |out| {
+        if profile == ExportProfile::Project {
+            write_project(out, doc)
+        } else {
+            validate_document(doc)?;
+            write_bitmap(out, doc, &extension(path), options)
+        }
+    })
+}
+
+fn validate_document(doc: &Document) -> Result<(), String> {
     if !Document::valid_layers(doc.width, doc.height, doc.layers.len())
         || doc.active >= doc.layers.len()
     {
@@ -236,20 +317,15 @@ pub fn save(path: &Path, doc: &Document) -> Result<(), String> {
     if doc.layers.iter().any(|l| l.pixels.len() != len) {
         return Err(BAD_PROJECT.into());
     }
-    atomic_write(path, |out| {
-        if ext == "rpaint" {
-            write_project(out, doc)
-        } else {
-            write_bitmap(out, doc, &ext)
-        }
-    })
+    Ok(())
 }
 
 // Layout: MAGIC + u16 LE version + exactly one gzip member. Uncompressed
 // content: u32 LE width, height, count, active id; then bottom-to-top layers
 // (u8 visibility, u16 LE name length, UTF-8 name, width * height * 4 raw RGBA).
 // The gzip CRC covers dimensions and layer metadata as well as pixel bytes.
-fn write_project(mut out: impl Write, doc: &Document) -> Result<(), String> {
+pub(crate) fn write_project(mut out: impl Write, doc: &Document) -> Result<(), String> {
+    validate_document(doc)?;
     out.write_all(MAGIC).map_err(write_err)?;
     out.write_all(&VERSION.to_le_bytes()).map_err(write_err)?;
     let mut gzip = GzEncoder::new(out, Compression::fast());
@@ -283,7 +359,7 @@ fn read_exact<const N: usize>(input: &mut impl Read) -> Result<[u8; N], String> 
     Ok(bytes)
 }
 
-fn read_project(mut input: impl BufRead) -> Result<Document, String> {
+pub(crate) fn read_project(mut input: impl BufRead) -> Result<Document, String> {
     if &read_exact::<8>(&mut input)? != MAGIC {
         return Err(BAD_PROJECT.into());
     }
@@ -335,7 +411,12 @@ fn read_project(mut input: impl BufRead) -> Result<Document, String> {
     Document::from_layers(w, h, layers, active).ok_or_else(|| BAD_PROJECT.into())
 }
 
-fn write_bitmap(mut out: impl Write + Seek, doc: &Document, ext: &str) -> Result<(), String> {
+fn write_bitmap(
+    mut out: impl Write + Seek,
+    doc: &Document,
+    ext: &str,
+    options: SaveOptions,
+) -> Result<(), String> {
     let (w, h) = (doc.width, doc.height);
     if ext == "ico" && w.max(h) > 256 {
         return Err("Для ICO уменьшите изображение до 256 × 256 пикселей или меньше.".into());
@@ -377,7 +458,7 @@ fn write_bitmap(mut out: impl Write + Seek, doc: &Document, ext: &str) -> Result
         "pam" => ImageFormat::Pnm,
         "jpg" | "jpeg" | "jpe" | "jfif" => {
             let rgb = on_white(rgba);
-            return JpegEncoder::new_with_quality(out, 95)
+            return JpegEncoder::new_with_quality(out, options.jpeg_quality)
                 .encode(&rgb, w, h, ExtendedColorType::Rgb8)
                 .map_err(write_err);
         }
@@ -391,7 +472,7 @@ fn write_bitmap(mut out: impl Write + Seek, doc: &Document, ext: &str) -> Result
 }
 
 /// Compact in-place. Formats without alpha must not turn erased pixels black.
-fn on_white(mut rgba: Vec<u8>) -> Vec<u8> {
+pub(crate) fn on_white(mut rgba: Vec<u8>) -> Vec<u8> {
     let n = rgba.len() / 4;
     for i in 0..n {
         let a = u32::from(rgba[i * 4 + 3]);
@@ -607,6 +688,24 @@ mod tests {
         for &(_, exts) in FORMATS {
             for &ext in exts {
                 let p = d.0.join(format!("Иконка.{}", ext.to_ascii_uppercase()));
+                let profile = export_profile(&p).unwrap();
+                let expected = match ext {
+                    "rpaint" => ExportProfile::Project,
+                    "gif" => ExportProfile::Gif,
+                    "jpg" | "jpeg" | "jpe" | "jfif" => ExportProfile::Jpeg,
+                    "pnm" | "ppm" | "pgm" | "pbm" => ExportProfile::WhiteMatte,
+                    _ => ExportProfile::PreserveAlpha,
+                };
+                assert_eq!(profile, expected, "{ext}");
+                assert!(!loses_transparency(&opaque, profile), "{ext}");
+                assert_eq!(
+                    loses_transparency(&doc, profile),
+                    !matches!(
+                        profile,
+                        ExportProfile::Project | ExportProfile::PreserveAlpha
+                    ),
+                    "{ext}"
+                );
                 save(&p, &doc).unwrap_or_else(|e| panic!("save {ext}: {e}"));
                 let renamed = d.0.join("без расширения");
                 fs::rename(&p, &renamed).unwrap();
@@ -627,6 +726,119 @@ mod tests {
                 assert_eq!(open(&p).unwrap().flatten(), opaque.flatten(), "{ext}");
             }
         }
+    }
+
+    #[test]
+    fn jpeg_quality_changes_size_and_error_and_defaults_to_95() {
+        let d = Scratch::new();
+        let p = d.0.join("рисунок.JPG");
+        let mut doc = Document::new(64, 64);
+        // A deterministic high-frequency monochrome signal isolates the
+        // quantizer from JPEG chroma subsampling and uniform-image edge cases.
+        let mut seed = 0x1357_9bdf_u32;
+        for px in doc.layers[0].pixels.as_chunks_mut::<4>().0 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            px[..3].fill((seed >> 24) as u8);
+        }
+        let reference = doc.flatten();
+        let encode = |jpeg_quality| {
+            save_with_options(&p, &doc, SaveOptions { jpeg_quality }).unwrap();
+            let stored = fs::read(&p).unwrap();
+            let error: u64 = open(&p)
+                .unwrap()
+                .flatten()
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                .sum();
+            (stored, error)
+        };
+        let (small, high_error) = encode(1);
+        let (large, low_error) = encode(100);
+        assert!(small.len() < large.len());
+        assert!(low_error < high_error);
+        let (default, _) = encode(95);
+        save(&p, &doc).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), default);
+        assert_eq!(SaveOptions::default().jpeg_quality, 95);
+        for suffix in ["jpeg", "JPE", "JFIF"] {
+            let alias = p.with_extension(suffix);
+            save_with_options(&alias, &doc, SaveOptions { jpeg_quality: 1 }).unwrap();
+            assert_eq!(fs::read(alias).unwrap(), small);
+        }
+    }
+
+    #[test]
+    fn transparency_warnings_follow_visible_alpha_including_rounding_and_gif_cutoff() {
+        use ExportProfile::*;
+        let mut doc = Document::new(1, 1);
+        doc.add_layer();
+        doc.layers[1].pixels[3] = 100;
+        assert!(!loses_transparency(&doc, Jpeg)); // opaque bottom layer
+        doc.layers[0].visible = false;
+        assert!(loses_transparency(&doc, Jpeg));
+        assert!(loses_transparency(&doc, Gif));
+        doc.layers[1].visible = false;
+        assert!(loses_transparency(&doc, WhiteMatte)); // all hidden
+        assert!(!loses_transparency(&doc, Gif));
+        doc.layers[0].visible = true;
+        assert!(!loses_transparency(&doc, Gif)); // hidden translucent top
+        assert!(!loses_transparency(&doc, WhiteMatte));
+        doc.layers[1].visible = true;
+        for bottom in 0..=255 {
+            doc.layers[0].pixels[3] = bottom;
+            for top in 0..=255 {
+                doc.layers[1].pixels[3] = top;
+                let alpha = doc.pixel(0, 0)[3];
+                assert_eq!(loses_transparency(&doc, Jpeg), alpha < 255);
+                assert_eq!(loses_transparency(&doc, Gif), (1..=254).contains(&alpha));
+            }
+        }
+        let d = Scratch::new();
+        let p = d.0.join("cutoff.gif");
+        let mut doc = Document::new(2, 1);
+        doc.layers[0].pixels[3] = 127;
+        doc.layers[0].pixels[7] = 128;
+        save(&p, &doc).unwrap();
+        let converted = open(&p).unwrap();
+        assert_eq!(converted.pixel(0, 0)[3], 0);
+        assert_eq!(converted.pixel(1, 0)[3], 255);
+        assert!(!loses_transparency(&converted, Gif));
+    }
+
+    #[test]
+    fn custom_options_never_bypass_safe_save_and_project_checks() {
+        let d = Scratch::new();
+        let path = d.0.join("preview.jpeg");
+        let doc = sample();
+        save(&path, &doc).unwrap();
+        let original = fs::read(&path).unwrap();
+        let valid = SaveOptions { jpeg_quality: 50 };
+        for jpeg_quality in [0, 101, 255] {
+            assert!(save_with_options(&path, &doc, SaveOptions { jpeg_quality }).is_err());
+        }
+        let link = d.0.join("link.jpeg");
+        symlink(&path, &link).unwrap();
+        assert!(save_with_options(&link, &doc, valid).is_err());
+        assert!(link.is_symlink());
+        let wrong = d.0.join("wrong.jpg");
+        let png = d.0.join("safe.png");
+        save_with_options(&png, &doc, SaveOptions { jpeg_quality: 0 }).unwrap();
+        assert_eq!(open(&png).unwrap().flatten(), doc.flatten());
+        fs::rename(&png, &wrong).unwrap();
+        let before = fs::read(&wrong).unwrap();
+        assert!(save_with_options(&wrong, &doc, valid).is_err());
+        assert_eq!(fs::read(&wrong).unwrap(), before);
+        let mut broken = doc.clone();
+        broken.layers[0].pixels.pop();
+        assert!(save_with_options(&path, &broken, valid).is_err());
+        let mut bytes = vec![];
+        assert!(write_project(&mut bytes, &broken).is_err());
+        assert!(bytes.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(d.0.read_dir().unwrap().count(), 3);
+        assert_eq!(export_profile(Path::new("unsupported.psd")), None);
+        assert_eq!(export_profile(Path::new("no-extension")), None);
     }
 
     #[test]

@@ -368,7 +368,7 @@ fn paint_glyph(c: &cairo::Context, name: &str, fg: gdk::RGBA) {
             disk(c, 18., 18., 3.1);
             tint(0x92cdff);
         }
-        "copy" | "copy-all" | "layer-duplicate" => {
+        "copy" | "copy-all" | "export" | "layer-duplicate" => {
             round(c, 3., 7., 13., 14., 2.);
             finish();
             round(c, 8., 3., 13., 14., 2.);
@@ -393,7 +393,7 @@ fn paint_glyph(c: &cairo::Context, name: &str, fg: gdk::RGBA) {
             finish();
             path(&[(14., 3.), (14., 8.), (19., 8.)]);
         }
-        "recent" => {
+        "recent" | "recover" => {
             circle(12., 12., 8.5);
             path(&[(12., 7.), (12., 12.), (15.8, 14.2)]);
         }
@@ -1069,10 +1069,12 @@ fn top_menus(
             ("new", "Создать", "Ctrl+N"),
             ("open", "Открыть…", "Ctrl+O"),
             ("recent", "Недавние файлы…", ""),
+            ("recover", "Восстановить рисунок…", ""),
             SEP,
             ("save", "Сохранить", "Ctrl+S"),
             ("save-as", "Сохранить как…", "F12"),
             ("save-project", "Сохранить проект…", ""),
+            ("export", "Экспортировать…", ""),
             SEP,
             ("print", "Печать…", "Ctrl+P"),
             ("image-properties", "Свойства изображения…", "Ctrl+E"),
