@@ -222,69 +222,38 @@ impl Editor {
     }
 }
 
-// Render a small replacement region if another visible layer covers the one
-// being edited. Drawing ink on top of the flattened image would be incorrect.
+// Composite even a topmost stroke in straight-alpha document space first:
+// applying it later over a Cairo image rounds partially transparent colours
+// differently from the actual paste operation.
 fn composite(doc: &Document, r: Rect, ink: &[u8]) -> Vec<u8> {
-    let mut out = Document::from_rgba(r.w, r.h, vec![0; ink.len()]).unwrap();
-    for (i, layer) in doc.layers.iter().enumerate().filter(|(_, l)| l.visible) {
-        if i == doc.active {
-            let mut active = Document::from_rgba(r.w, r.h, doc.copy_rect(r)).unwrap();
-            active.paste(0, 0, r.w, r.h, ink);
-            out.paste(0, 0, r.w, r.h, &active.layers[0].pixels);
-        } else {
-            for j in 0..r.h {
-                let start = ((r.y as u32 + j) * doc.width + r.x as u32) as usize * 4;
-                out.paste(
-                    0,
-                    j as i32,
-                    r.w,
-                    1,
-                    &layer.pixels[start..start + r.w as usize * 4],
-                );
-            }
-        }
-    }
-    out.layers.pop().unwrap().pixels
+    let mut active = Document::from_rgba(r.w, r.h, doc.copy_rect(r)).unwrap();
+    active.paste(0, 0, r.w, r.h, ink);
+    doc.composite_preview(r, active.layers.pop().unwrap().pixels)
 }
 
-pub(super) fn draw(c: &cairo::Context, s: &State, dark: bool) {
+pub(super) fn preview(s: &State, visible: Rect, mut emit: impl FnMut(Rect, Vec<u8>)) {
+    let Some(curve) = &s.curve else {
+        return;
+    };
+    let doc = &s.doc;
+    if !doc.layers[doc.active].visible || curve.ink[3] == 0 {
+        return;
+    }
+    // Preserve the curve algorithm’s original rasterization bounds. Clipping
+    // and re-originating its control points would alter pixel rounding.
+    for r in curve.tiles(doc.width, doc.height) {
+        if canvas_render::intersection(visible, r).is_some() {
+            emit(r, composite(doc, r, &curve.raster(r)));
+        }
+    }
+}
+
+pub(super) fn draw_guides(c: &cairo::Context, s: &State) {
     let Some(curve) = &s.curve else {
         return;
     };
     let z = s.zoom;
-    let doc = &s.doc;
     let _ = c.save();
-    if doc.layers[doc.active].visible && curve.ink[3] != 0 {
-        let covered = doc.layers[doc.active + 1..].iter().any(|l| l.visible);
-        let clip = c.clip_extents().ok();
-        for r in curve.tiles(doc.width, doc.height) {
-            let x = f64::from(r.x) * z;
-            let y = f64::from(r.y) * z;
-            let w = f64::from(r.w) * z;
-            let h = f64::from(r.h) * z;
-            if clip.is_some_and(|(l, t, rr, b)| x + w <= l || y + h <= t || x >= rr || y >= b) {
-                continue;
-            }
-            let mut pixels = curve.raster(r);
-            if covered {
-                pixels = composite(doc, r, &pixels);
-            }
-            if let Some(tile) = surface(r.w, r.h, &pixels) {
-                let _ = c.save();
-                c.set_antialias(cairo::Antialias::None);
-                c.rectangle(x, y, w, h);
-                c.clip();
-                if covered {
-                    checker(c, dark);
-                }
-                c.scale(z, z);
-                let _ = c.set_source_surface(&tile, f64::from(r.x), f64::from(r.y));
-                c.source().set_filter(cairo::Filter::Nearest);
-                let _ = c.paint();
-                let _ = c.restore();
-            }
-        }
-    }
     if curve.grip != Some(Grip::Baseline) {
         let points = curve.points.map(|p| center(p, z));
         // Light/dark alternating tangents remain visible on busy images.

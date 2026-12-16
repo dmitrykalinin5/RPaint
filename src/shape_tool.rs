@@ -689,187 +689,22 @@ impl Editor {
     }
 }
 
-// Pixman samples nearest-neighbour images in 16.16 fixed point. If Cairo
-// rounds the inverse transform separately for each clipped draw, a tie may
-// select different adjacent pixels on the base and the draft. Quantize once
-// about the viewport centre and subtract the tile's integer origin afterwards.
-#[derive(Clone, Copy)]
-struct Axis {
-    origin: f64,
-    scale: f64,
-    step: f64,
-    bias: f64,
-}
-
-impl Axis {
-    fn new(origin: f64, scale: f64, mid: f64, zoom: f64) -> Self {
-        // Keep sampled pixel centres at 2 mod 4 in Pixman's fixed-point
-        // units: even a one-unit matrix rounding can never cross an exact tie.
-        let step = (16384. / (scale * zoom)).round() / 16384.;
-        let ideal = mid / zoom - (mid * scale + origin) * step;
-        let half = step * 0.5;
-        let bias = ((ideal + half) * 16384.).round() / 16384. - half - 2. / 65536.;
-        Self {
-            origin,
-            scale,
-            step,
-            bias,
-        }
-    }
-
-    fn source(self, user: f64) -> f64 {
-        (user * self.scale + self.origin) * self.step + self.bias
-    }
-
-    // At an exact half-pixel boundary Nearest chooses the preceding sample.
-    // Use the very same shared boundary for the right and left of two tiles.
-    fn boundary(self, pixel: i32) -> f64 {
-        let device = (f64::from(pixel) - self.bias) / self.step;
-        ((device + 0.5).floor() - self.origin) / self.scale
-    }
-}
-
-struct Sampling {
-    x: Axis,
-    y: Axis,
-}
-
-impl Sampling {
-    fn new(c: &cairo::Context, zoom: f64) -> Self {
-        let (left, top, right, bottom) = c.clip_extents().unwrap_or_default();
-        Self::at(c, zoom, (left + right) / 2., (top + bottom) / 2.)
-    }
-    fn at(c: &cairo::Context, zoom: f64, mx: f64, my: f64) -> Self {
-        let target = c.target();
-        let (sx, sy) = target.device_scale();
-        let (dx, dy) = target.device_offset();
-        let (x, y) = c.user_to_device(0., 0.);
-        let (w, h) = c.user_to_device_distance(1., 1.).unwrap_or((1., 1.));
-        Self {
-            x: Axis::new(x * sx + dx, w * sx, mx, zoom),
-            y: Axis::new(y * sy + dy, h * sy, my, zoom),
-        }
-    }
-
-    fn configure(&self, pattern: &cairo::SurfacePattern, x: i32, y: i32) {
-        pattern.set_filter(cairo::Filter::Nearest);
-        pattern.set_matrix(cairo::Matrix::new(
-            self.x.scale * self.x.step,
-            0.,
-            0.,
-            self.y.scale * self.y.step,
-            self.x.source(0.) - f64::from(x),
-            self.y.source(0.) - f64::from(y),
-        ));
-    }
-
-    fn paint(&self, c: &cairo::Context, image: &cairo::ImageSurface, x: i32, y: i32) {
-        let pattern = cairo::SurfacePattern::create(image);
-        self.configure(&pattern, x, y);
-        let _ = c.set_source(&pattern);
-        let _ = c.paint();
-    }
-}
-
-pub(super) fn set_checker_pattern(c: &cairo::Context, pattern: &cairo::SurfacePattern) {
-    // Anchor the repeated screen pattern once, independently of tile clips.
-    Sampling::at(c, 1., 0., 0.).configure(pattern, 0, 0);
-}
-
-// A nearest-neighbour bitmap occupies whole device pixels. An antialiased
-// canvas clip would blend the draft and its checker twice on the outer row.
-pub(super) fn clip_canvas(c: &cairo::Context, width: f64, height: f64) {
-    let aa = c.antialias();
-    c.set_antialias(cairo::Antialias::None);
-    c.rectangle(0., 0., width, height);
-    c.clip();
-    c.set_antialias(aa);
-}
-
-pub(super) fn paint_base(c: &cairo::Context, image: &cairo::ImageSurface, z: f64) {
-    let _ = c.save();
-    Sampling::new(c, z).paint(c, image, 0, 0);
-    let _ = c.restore();
-}
-
-pub(super) fn paint_tile(
-    c: &cairo::Context,
-    image: &cairo::ImageSurface,
-    r: Rect,
-    z: f64,
-    dark: bool,
-) {
-    let sampling = Sampling::new(c, z);
-    let left = sampling.x.boundary(r.x);
-    let top = sampling.y.boundary(r.y);
-    let right = sampling.x.boundary(r.x + r.w as i32);
-    let bottom = sampling.y.boundary(r.y + r.h as i32);
-    if right <= left || bottom <= top {
-        return;
-    }
-    let _ = c.save();
-    c.set_antialias(cairo::Antialias::None);
-    c.rectangle(left, top, right - left, bottom - top);
-    c.clip();
-    // This tile already includes every layer, so clear the old composite.
-    checker(c, dark);
-    sampling.paint(c, image, r.x, r.y);
-    let _ = c.restore();
-}
-
-// Limit scratch space by rendering only the requested viewport in small tiles.
-// The engine intersects each tile with the shape's ink bounds before allocation.
-pub(super) fn tiles(
-    c: &cairo::Context,
-    doc: &Document,
-    z: f64,
-) -> impl Iterator<Item = Rect> + use<> {
-    const SIDE: usize = 1024;
-    let (left, top, right, bottom) =
-        c.clip_extents()
-            .unwrap_or((0., 0., f64::from(doc.width) * z, f64::from(doc.height) * z));
-    let left = ((left / z).floor() as i32).max(0);
-    let top = ((top / z).floor() as i32).max(0);
-    let right = ((right / z).ceil() as i32).min(doc.width as i32);
-    let bottom = ((bottom / z).ceil() as i32).min(doc.height as i32);
-    (top..bottom).step_by(SIDE).flat_map(move |y| {
-        (left..right).step_by(SIDE).map(move |x| Rect {
-            x,
-            y,
-            w: (right - x).min(SIDE as i32) as u32,
-            h: (bottom - y).min(SIDE as i32) as u32,
-        })
-    })
-}
-
-pub(super) fn draw(c: &cairo::Context, s: &State, dark: bool, size: u32, opacity: f64) {
-    let Some(draft) = s.shape_draft.as_ref() else {
-        return;
-    };
+pub(super) fn preview(s: &State, cell: Rect, size: u32, opacity: f64) -> Option<(Rect, Vec<u8>)> {
+    let draft = s.shape_draft.as_ref()?;
     let style = draft.style(s, size, opacity);
-    let z = s.zoom;
-    let doc = &s.doc;
-    let _ = c.save();
-    if style.has_ink() && doc.layers[doc.active].visible {
-        for clip in tiles(c, doc, z) {
-            let Some((r, pixels)) = doc.shape_preview_rotated(
-                draft.kind,
-                draft.from,
-                draft.to,
-                style.size,
-                style.outline,
-                style.fill,
-                draft.angle,
-                clip,
-            ) else {
-                continue;
-            };
-            if let Some(tile) = surface(r.w, r.h, &pixels) {
-                paint_tile(c, &tile, r, z, dark);
-            }
-        }
+    if !style.has_ink() {
+        return None;
     }
-    let _ = c.restore();
+    s.doc.shape_preview_rotated(
+        draft.kind,
+        draft.from,
+        draft.to,
+        style.size,
+        style.outline,
+        style.fill,
+        draft.angle,
+        cell,
+    )
 }
 
 pub(super) fn draw_handles(c: &cairo::Context, s: &State) {
@@ -1222,6 +1057,64 @@ mod tests {
         assert_eq!(s.doc.flatten(), rotated);
     }
 
+    #[test]
+    fn scrolled_recording_replays_draft_and_commit_identically() {
+        // GtkDrawingArea records in logical pixels; GSK applies the monitor
+        // transform on replay. The first case reproduces the 1550 × 850
+        // scrolled noise fixture and the (-362, +62) physical paper origin.
+        let mut doc = Document::new(1550, 850);
+        for (i, p) in doc.layers[0]
+            .pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let (x, y) = (i % 1550, i / 1550);
+            *p = [
+                (20 + (23 * x + 17 * y) % 137) as u8,
+                (14 + (31 * x + 7 * y) % 193) as u8,
+                (55 + (7 * x + 13 * y) % 126) as u8,
+                (15 + (3 * y + 29 * x) % 226) as u8,
+            ];
+        }
+        let mut s = state(doc);
+        s.primary = [224, 48, 31, 255];
+        s.secondary = [31, 128, 62, 171];
+        s.shape_fill = true;
+        let mut d = ShapeDraft::new(Shape::Ellipse, (695, 128), false);
+        d.update(&s.doc, (1221, 339), false);
+        let style = d.style(&s, 5, 0.68);
+        for (scale, zoom, offset) in [
+            (1.25, 1., (-362., 62.)),
+            (1., 1.25, (-480., -25.)),
+            (2., 0.33, (-60., 12.)),
+            (1.5, 0.67, (-248.5, -19.25)),
+        ] {
+            s.zoom = zoom;
+            let replay = |s: &State| canvas_render::recorded(s, scale, offset, 1180, 520);
+            let before = replay(&s);
+            s.shape_draft = Some(d);
+            let preview = replay(&s);
+            assert!(before != preview, "test must put actual ink on screen");
+            s.shape_draft = None;
+            assert!(
+                before == replay(&s),
+                "the draft must not mutate the cached base"
+            );
+            assert!(d.commit(&mut s.doc, style));
+            s.changed();
+            let final_frame = replay(&s);
+            let bad = preview.iter().zip(&final_frame).position(|(a, b)| a != b);
+            assert_eq!(
+                bad, None,
+                "first byte at {scale} × {zoom}, offset={offset:?}"
+            );
+            assert!(s.doc.undo());
+            s.changed();
+        }
+    }
+
     // Exercise the actual Cairo tile path, not just the engine's RGBA helper.
     fn canvas(s: &State, scale: f64, offset: (f64, f64)) -> Vec<u8> {
         let z = s.zoom;
@@ -1239,11 +1132,9 @@ mod tests {
         {
             let c = cairo::Context::new(&image).unwrap();
             c.translate(offset.0, offset.1);
-            clip_canvas(&c, w, h);
+            canvas_render::clip_canvas(&c, w, h);
             checker(&c, true);
-            let base = surface(s.doc.width, s.doc.height, &s.doc.flatten()).unwrap();
-            paint_base(&c, &base, z);
-            draw(&c, s, true, 5, 0.68);
+            canvas_render::draw(&c, s, 5, 0.68);
         }
         image.data().unwrap().to_vec()
     }
@@ -1307,6 +1198,7 @@ mod tests {
             let preview = canvas(&s, scale, offset);
             s.shape_draft = None;
             assert!(d.commit(&mut s.doc, style));
+            s.changed();
             let committed = canvas(&s, scale, offset);
             let different = preview.iter().zip(&committed).position(|(a, b)| a != b);
             assert_eq!(
@@ -1314,6 +1206,7 @@ mod tests {
                 "zoom {z} × {scale}, offset {offset:?}: first differing byte"
             );
             assert!(s.doc.undo());
+            s.changed();
         }
     }
 }

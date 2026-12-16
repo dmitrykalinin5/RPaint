@@ -159,26 +159,35 @@ impl Packed {
         })
     }
 
-    fn unpack(&self, len: usize) -> Vec<u8> {
-        let v = match self {
-            Self::Literal(v) => return v.clone(),
-            Self::Rle(v) => v,
-        };
-        let mut out = Vec::with_capacity(len);
-        for (block, bytes) in Self::runs(v) {
-            if bytes == block.len() {
-                out.extend_from_slice(block);
-            } else {
-                let start = out.len();
-                out.resize(start + bytes, 0);
-                out[start..]
-                    .as_chunks_mut::<4>()
-                    .0
-                    .fill(block.try_into().unwrap());
+    // Restore into an existing layer when its geometry is unchanged. For a
+    // 4096² document this avoids faulting 64 MiB of new pages per layer on
+    // every Undo/Redo. If dimensions changed, don't pin the old allocation.
+    fn restore_pixels(&self, pixels: &mut Vec<u8>, len: usize) {
+        let runs = match self {
+            Self::Literal(raw) => {
+                if pixels.len() == len {
+                    pixels.copy_from_slice(raw);
+                } else {
+                    *pixels = raw.clone();
+                }
+                return;
             }
+            Self::Rle(runs) => runs,
+        };
+        if pixels.len() != len {
+            *pixels = vec![0; len];
         }
-        debug_assert_eq!(out.len(), len);
-        out
+        let mut out = pixels.as_mut_slice();
+        for (block, bytes) in Self::runs(runs) {
+            let (dst, rest) = out.split_at_mut(bytes);
+            if bytes == block.len() {
+                dst.copy_from_slice(block);
+            } else {
+                dst.as_chunks_mut::<4>().0.fill(block.try_into().unwrap());
+            }
+            out = rest;
+        }
+        debug_assert!(out.is_empty());
     }
 
     // Compare the staged snapshot without allocating an unpacked layer.
@@ -451,17 +460,22 @@ impl Document {
     }
     fn restore(&mut self, snapshot: &Frame) {
         self.tip = None;
-        self.layers.clear();
+        let len = snapshot.width as usize * snapshot.height as usize * 4;
+        if self.width != snapshot.width || self.height != snapshot.height {
+            self.layers.clear();
+        }
         self.width = snapshot.width;
         self.height = snapshot.height;
         self.active = snapshot.active;
-        let len = self.width as usize * self.height as usize * 4;
-        for (name, visible, pixels) in &snapshot.layers {
-            self.layers.push(Layer {
-                name: name.clone(),
-                visible: *visible,
-                pixels: pixels.unpack(len),
-            });
+        self.layers.resize_with(snapshot.layers.len(), || Layer {
+            name: String::new(),
+            visible: true,
+            pixels: Vec::new(),
+        });
+        for (layer, (name, visible, pixels)) in self.layers.iter_mut().zip(&snapshot.layers) {
+            layer.name.clone_from(name);
+            layer.visible = *visible;
+            pixels.restore_pixels(&mut layer.pixels, len);
         }
     }
     pub fn undo(&mut self) -> bool {
@@ -1503,7 +1517,14 @@ mod tests {
                     raw.extend_from_slice(&current);
                 }
                 let packed = Packed::new(&raw);
-                assert_eq!(packed.unpack(raw.len()), raw);
+                let mut restored = Vec::new();
+                packed.restore_pixels(&mut restored, raw.len());
+                assert_eq!(restored, raw);
+                let storage = restored.as_ptr();
+                restored.fill(99);
+                packed.restore_pixels(&mut restored, raw.len());
+                assert_eq!(restored, raw);
+                assert_eq!(storage, restored.as_ptr());
                 assert!(packed.matches(&raw));
                 assert!(!packed.matches(&raw[1..]));
                 let last = raw.len() - 1;

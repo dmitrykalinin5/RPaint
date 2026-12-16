@@ -1,4 +1,6 @@
+mod canvas_cache;
 mod canvas_input;
+mod canvas_render;
 mod canvas_selection;
 mod curve_tool;
 mod edit;
@@ -89,7 +91,7 @@ struct State {
     shape_draft: Option<shape_tool::ShapeDraft>,
     drag: Option<Drag>,
     cursor: Option<Point>,
-    cache: Option<cairo::ImageSurface>,
+    cache: canvas_cache::TileCache,
     dirty: bool,
     revision: u64,
     layer_signature: Option<(usize, Vec<(String, bool)>)>,
@@ -115,7 +117,7 @@ impl Default for State {
             shape_draft: None,
             drag: None,
             cursor: None,
-            cache: None,
+            cache: Default::default(),
             dirty: false,
             revision: 0,
             layer_signature: None,
@@ -127,7 +129,14 @@ impl State {
         self.curve.is_some() || self.shape_draft.is_some() || self.polygon_draft.is_some()
     }
     fn changed(&mut self) {
-        self.cache = None;
+        self.cache.clear();
+        self.mark_modified();
+    }
+    fn stroke_changed(&mut self, from: Point, to: Point, size: u32) {
+        self.cache.invalidate_stroke(from, to, size);
+        self.mark_modified();
+    }
+    fn mark_modified(&mut self) {
         self.dirty = true;
         self.revision = self.revision.wrapping_add(1);
     }
@@ -140,7 +149,7 @@ impl State {
         self.polygon_draft = None;
         self.curve = None;
         self.shape_draft = None;
-        self.cache = None;
+        self.cache.clear();
         self.dirty = false;
         self.layer_signature = None;
         self.revision = self.revision.wrapping_add(1);
@@ -277,6 +286,7 @@ impl Editor {
         });
         u.canvas.add_controller(motion);
         self.wire_zoom();
+        canvas_render::wire_viewport(u);
         for control in [&u.size, &u.opacity] {
             let weak = Rc::downgrade(self);
             control.connect_value_changed(move |_| {
@@ -965,7 +975,7 @@ impl Editor {
                     };
                     s.doc.checkpoint();
                     s.doc.stroke(brush, p, p, size, color);
-                    s.changed();
+                    s.stroke_changed(p, p, size);
                     s.drag = Some(Drag::Stroke {
                         point: p,
                         brush,
@@ -998,8 +1008,8 @@ impl Editor {
                 color,
             } if *point != p => {
                 s.doc.stroke(*brush, *point, p, sw, *color);
+                s.stroke_changed(*point, p, sw);
                 *point = p;
-                s.changed();
             }
             Drag::Select { start, end, free } => {
                 let p = clip_point(&s.doc, p);
@@ -1146,7 +1156,7 @@ impl Editor {
         self.refresh();
     }
     fn paint(&self, c: &cairo::Context, w: i32, h: i32) {
-        let mut s = self.state.borrow_mut();
+        let s = self.state.borrow();
         let z = s.zoom;
         let dw = f64::from(s.doc.width);
         let dh = f64::from(s.doc.height);
@@ -1160,36 +1170,26 @@ impl Editor {
             },
         );
         let _ = c.paint();
-        if s.cache.is_none() {
-            s.cache = surface(s.doc.width, s.doc.height, &s.doc.flatten());
-        }
         let _ = c.save();
         c.translate(PAD, PAD);
         c.set_source_rgba(0., 0., 0., 0.17);
         c.rectangle(3., 3., dw * z, dh * z);
         let _ = c.fill();
         let _ = c.save();
-        shape_tool::clip_canvas(c, dw * z, dh * z);
+        canvas_render::clip_canvas(c, dw * z, dh * z);
+        canvas_render::clip_viewport(c, self.ui());
         // Pattern in screen pixels so transparency is legible at every magnification.
         checker(c, dark);
-        if let Some(surf) = &s.cache {
-            shape_tool::paint_base(c, surf, z);
-        }
-        curve_tool::draw(c, &s, dark);
-        shape_tool::draw(
+        let opacity = self.ui().opacity.value() / 100.;
+        canvas_render::draw_on_monitor(
             c,
             &s,
-            dark,
             self.ui().size.value() as u32,
-            self.ui().opacity.value() / 100.,
+            opacity,
+            canvas_render::monitor_scale(self.ui()),
         );
-        polygon_tool::draw(
-            c,
-            &s,
-            dark,
-            self.ui().size.value() as u32,
-            self.ui().opacity.value() / 100.,
-        );
+        curve_tool::draw_guides(c, &s);
+        polygon_tool::draw_guides(c, &s, opacity);
         if s.grid && z >= 4.0 {
             let (left, top, right, bottom) = c.clip_extents().unwrap_or((0., 0., dw * z, dh * z));
             c.set_source_rgba(0.1, 0.12, 0.15, 0.25);
@@ -1554,7 +1554,7 @@ fn checker(c: &cairo::Context, dark: bool) {
         }
         let pattern = cairo::SurfacePattern::create(&tile);
         pattern.set_extend(cairo::Extend::Repeat);
-        shape_tool::set_checker_pattern(c, &pattern);
+        canvas_render::set_checker_pattern(c, &pattern);
         let _ = c.set_source(pattern);
         let _ = c.paint();
     }

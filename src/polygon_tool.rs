@@ -341,29 +341,27 @@ impl Editor {
     }
 }
 
-pub(super) fn draw(c: &cairo::Context, s: &State, dark: bool, size: u32, opacity: f64) {
+pub(super) fn preview(s: &State, cell: Rect, size: u32, opacity: f64) -> Option<(Rect, Vec<u8>)> {
+    let draft = s.polygon_draft.as_ref()?;
+    if draft.points.len() < 2 {
+        return None;
+    }
+    let (outline, fill) = colors(s, opacity);
+    s.doc
+        .polygon_preview(&draft.points, size, outline, fill, cell)
+}
+
+pub(super) fn draw_guides(c: &cairo::Context, s: &State, opacity: f64) {
     let Some(draft) = s.polygon_draft.as_ref() else {
         return;
     };
     let (outline, fill) = colors(s, opacity);
     let z = s.zoom;
     let _ = c.save();
-    if draft.points.len() >= 2 {
-        if s.doc.layers[s.doc.active].visible && (outline.is_some() || fill.is_some()) {
-            for clip in shape_tool::tiles(c, &s.doc, z) {
-                let Some((r, pixels)) =
-                    s.doc
-                        .polygon_preview(&draft.points, size, outline, fill, clip)
-                else {
-                    continue;
-                };
-                if let Some(tile) = surface(r.w, r.h, &pixels) {
-                    shape_tool::paint_tile(c, &tile, r, z, dark);
-                }
-            }
-        } else {
-            dash_path(c, &draft.points, z, 0, 0, true);
-        }
+    if draft.points.len() >= 2
+        && (!s.doc.layers[s.doc.active].visible || (outline.is_none() && fill.is_none()))
+    {
+        dash_path(c, &draft.points, z, 0, 0, true);
     }
     if let Phase::Collect { guide: Some(q) } = draft.phase
         && s.cursor.is_some()
@@ -544,9 +542,8 @@ mod tests {
         {
             let c = cairo::Context::new(&image).unwrap();
             checker(&c, true);
-            let base = surface(s.doc.width, s.doc.height, &s.doc.flatten()).unwrap();
-            shape_tool::paint_base(&c, &base, s.zoom);
-            draw(&c, s, true, 5, 0.6);
+            canvas_render::draw(&c, s, 5, 0.6);
+            draw_guides(&c, s, 0.6);
         }
         image.data().unwrap().to_vec()
     }
@@ -576,10 +573,12 @@ mod tests {
             assert!(!s.doc.can_undo());
             let d = s.polygon_draft.take().unwrap();
             assert!(d.commit(&mut s.doc, 5, outline, fill));
+            s.changed();
             let committed = canvas(&s, scale);
             let mismatch = preview.iter().zip(&committed).position(|(a, b)| a != b);
             assert_eq!(mismatch, None, "zoom {z} × {scale}");
             assert!(s.doc.undo());
+            s.changed();
         }
     }
 }
